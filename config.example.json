@@ -1,0 +1,12 @@
+{
+  "auto_chat": false,
+  "scheduler": false,
+  "real_send": false,
+  "bot_mode": "mock",
+  "webhook_url": "",
+  "timeout": 10,
+  "max_attempts": 3,
+  "text_field": "text",
+  "correlation_field": "correlation_id",
+  "response_field": "text"
+}

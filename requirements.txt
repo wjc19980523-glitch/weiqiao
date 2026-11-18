@@ -1,0 +1,5 @@
+# Python >= 3.12. No global pip install is required.
+# PDF parser: bundled pure-Python wheel in vendor/ (verified at runtime).
+# To restore the wheel: python -m pip download --no-deps --only-binary=:all: --dest vendor pypdf==7.1.0
+# All other runtime and test code uses the Python standard library.
+pypdf==7.1.0

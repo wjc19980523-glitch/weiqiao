@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+umask 077
+APP_CONTENTS=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+export SSL_CERT_FILE="$APP_CONTENTS/Resources/python/lib/python3.12/site-packages/certifi/cacert.pem"
+exec "$APP_CONTENTS/Resources/python/bin/python3.12" -E -s -B -X utf8 "$APP_CONTENTS/Resources/platform/macos_launcher.py" "$@"

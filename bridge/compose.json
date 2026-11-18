@@ -1,0 +1,45 @@
+{
+  "name": "wechat-local-console",
+  "services": {
+    "redis": {
+      "image": "redis:7-alpine",
+      "command": ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""],
+      "environment": {"REDIS_PASSWORD": "${WECHAT_REDIS_PASSWORD:?Run wechat_runtime.py}"},
+      "volumes": ["wechat-redis:/data"],
+      "networks": ["private"],
+      "restart": "unless-stopped",
+      "logging": {"driver": "none"}
+    },
+    "protocol": {
+      "image": "${WECHAT_PROTOCOL_IMAGE:?Run wechat_runtime.py}",
+      "environment": {
+        "WECHAT_PORT": "9000", "REDIS_HOST": "redis", "REDIS_PORT": "6379",
+        "REDIS_PASSWORD": "${WECHAT_REDIS_PASSWORD:?Run wechat_runtime.py}",
+        "REDIS_DB": "0", "WECHAT_CLIENT_HOST": "127.0.0.1:1"
+      },
+      "networks": ["private", "outbound"],
+      "depends_on": ["redis"],
+      "restart": "unless-stopped",
+      "security_opt": ["no-new-privileges:true"],
+      "cap_drop": ["ALL"],
+      "logging": {"driver": "none"}
+    },
+    "gateway": {
+      "image": "python:3.12-alpine",
+      "command": ["python", "-B", "/app/gateway.py"],
+      "user": "65534:65534",
+      "volumes": ["./gateway.py:/app/gateway.py:ro"],
+      "environment": {"WECHAT_GATEWAY_TOKEN": "${WECHAT_GATEWAY_TOKEN:?Run wechat_runtime.py}"},
+      "ports": ["127.0.0.1:18767:8080"],
+      "networks": ["private", "frontend"],
+      "depends_on": ["protocol"],
+      "restart": "unless-stopped",
+      "read_only": true,
+      "security_opt": ["no-new-privileges:true"],
+      "cap_drop": ["ALL"],
+      "logging": {"driver": "none"}
+    }
+  },
+  "networks": {"private": {"internal": true}, "outbound": {}, "frontend": {}},
+  "volumes": {"wechat-redis": {}}
+}
