@@ -1,0 +1,44 @@
+data/
+.test-artifacts/
+__pycache__/
+*.pyc
+.env
+.env.local
+.env.*
+!.env.example
+*.local.ps1
+*.sqlite3*
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.dpapi
+*.key
+*.pem
+*.p12
+*.log
+*.pid
+*.out
+*.err
+.venv/
+venv/
+.pytest_cache/
+dist/
+backups/
+local-preserved/
+LOCAL_BASELINE.json
+
+# Desktop installers and downloaded executables are rebuilt from pinned assets.
+*.exe
+*.dmg
+*.app/
+tools/agent-wechat-*/wx
+tools/cloudflared-*/cloudflared
+
+# Historic live-account acceptance records/screenshots stay on this computer.
+# Publish only the maintained, sanitized documentation below.
+docs/*
+!docs/README.md
+!docs/DEVELOPMENT.md
+tools/agent-wechat-*/wx.exe
+tools/cloudflared-*/cloudflared.exe
