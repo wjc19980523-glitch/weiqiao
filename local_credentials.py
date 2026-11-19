@@ -40,6 +40,10 @@ def save_bot_token(directory, token):
         raise ValueError('请输入 key 原值，不要包含空格或换行')
     if token.lower().startswith(('authorization:', 'bearer')):
         raise ValueError('请输入 key，不要输入完整 header')
+    if sys.platform == 'linux' and os.environ.get('WQ_CLOUD') == '1':
+        from cloud.secret_store import save
+        save(directory, token)
+        return
     if sys.platform=='darwin':
         from macos_keychain import token as keychain_token
         keychain_token(directory,token)
@@ -55,6 +59,9 @@ def save_bot_token(directory, token):
 def bot_token(directory=None):
     if directory is None:
         return os.environ.get('BOT_WEBHOOK_TOKEN','')
+    if sys.platform == 'linux' and os.environ.get('WQ_CLOUD') == '1':
+        from cloud.secret_store import read
+        return read(directory)
     if sys.platform=='darwin':
         from macos_keychain import token as keychain_token
         try:

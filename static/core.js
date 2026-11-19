@@ -13,7 +13,7 @@ function connectionHome(s){
     +row('微信',w.connected?(w.nickname||'已登录'):w.login_pending?'等待扫码确认':'尚未连接','accounts',w.connected?'管理':'连接微信',w.connected)
     +row('Grok Bot',bot?(pending?`${pending} 条请求处理中`:'连接已验证'):s.receiver_ready?'等待完成 Bot 设置':'尚未连接','settings',bot?'管理':'连接 Grok',bot)
     +row(state.workspaces.direct_supported?'聊天':'微信群',groups.length?`${groupCount} 个群 · ${directCount} 位私聊 · ${groups.slice(0,2).map(x=>x.name).join('、')}${groups.length>2?' 等':''}`:'选择群或私聊联系人','groups',groups.length?'管理会话':'选择会话',groups.length>0)
-    +`</section>${failed?`<div class="connection-alert" role="status"><span>最近 ${failed} 条请求失败或超时</span><button data-nav="settings">查看原因 →</button></div>`:''}<p class="home-note">使用时保持电脑开机联网，关闭网页不影响后台运行。</p>`;
+    +`</section>${failed?`<div class="connection-alert" role="status"><span>最近 ${failed} 条请求失败或超时</span><button data-nav="settings">查看原因 →</button></div>`:''}<p class="home-note">${cloudPortal?'云端持续运行，关闭网页或电脑不影响后台任务。':'使用时保持电脑开机联网，关闭网页不影响后台运行。'}</p>`;
 }
 function bindConnectionHome(){
   clearInterval(homePoll);const mount=setupMount;
@@ -66,7 +66,7 @@ function installCoreViews(){
   views.daily=()=>renderRealReports();
   views.memory=()=>{
     const x=state.real_bridge.context;
-    return renderBotMemory()+panel('收到的文件',`<p class="muted">在群里发送文件后，@ Cheng 提出读取或分析要求。支持 Word、Excel、CSV、Markdown、PPTX、PDF、TXT，每份最多 10 MiB。</p><div id="context-files">${contextFiles(x)}</div><pre id="context-file-preview" class="report" hidden></pre>`)
+    return renderBotMemory()+panel('收到的文件',`<p class="muted">在群里发送文件后，@ 机器人 提出读取或分析要求。支持 Word、Excel、CSV、Markdown、PPTX、PDF、TXT，每份最多 10 MiB。</p><div id="context-files">${contextFiles(x)}</div><pre id="context-file-preview" class="report" hidden></pre>`)
       +fold('Grok 的资料查询',renderGrokToolActivity())+fold('最近使用的资料',`<div id="context-runs">${contextRuns(x)}</div>`)+`<div id="context-error" class="error" role="alert"></div>`;
   };
   const mediaView=renderMedia;

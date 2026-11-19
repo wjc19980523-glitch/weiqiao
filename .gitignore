@@ -27,6 +27,8 @@ dist/
 backups/
 local-preserved/
 LOCAL_BASELINE.json
+cloud/runtime/
+cloud/test-runtime/
 
 # Desktop installers and downloaded executables are rebuilt from pinned assets.
 *.exe

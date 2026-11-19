@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 from db import log, now
-from callback_auth import bearer_token, result_contract
+from callback_auth import bearer_token, result_contract, new_callback_token
 from integrations import Invalid, BotHTTPError, validate_url, call_bot
 from local_credentials import bot_token, save_bot_token, approve_host
 from service import string, boolean, integer
@@ -199,7 +199,7 @@ class Connections:
                 if row['fingerprint']!=self.fingerprint():
                     c.execute("UPDATE connection_tests SET state='changed',detail=?,updated_at=? WHERE id=?",(DETAILS['changed'],now(),row['id']))
                     return
-                callback_token=secrets.token_urlsafe(32)
+                callback_token=new_callback_token()
                 digest=hashlib.sha256(callback_token.encode()).hexdigest()
                 c.execute("UPDATE connection_tests SET state='sending',callback_hash=?,detail=?,updated_at=? WHERE id=?",(digest,DETAILS['sending'],now(),row['id']))
             s=self.db.settings()

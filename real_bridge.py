@@ -11,7 +11,7 @@ from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 from db import log, now
-from callback_auth import bearer_token, result_contract
+from callback_auth import bearer_token, result_contract, new_callback_token
 from integrations import Invalid, BotHTTPError, call_bot
 from local_credentials import bot_token
 from service import boolean, string
@@ -316,7 +316,7 @@ class RealBotBridge:
                 with self.db.tx() as c:
                     c.execute("UPDATE real_bot_jobs SET next_prepare=? WHERE id=? AND state='queued'",(time.time()+2,job['id']))
                 return False
-        token=secrets.token_urlsafe(32)
+        token=new_callback_token()
         source=({'text':prepared} if prepared is not None else {'text':job['context']} if job['kind']!='chat'
                 else self.db.rows('SELECT text FROM messages WHERE id=?',(job['message_id'],))[0])
         if job['kind']==PRIVATE_TODOS:

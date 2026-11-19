@@ -1,0 +1,17 @@
+*
+!*.py
+!cloud/
+!cloud/**
+cloud/runtime/
+cloud/test-runtime/
+cloud/**/__pycache__/
+!static/
+!static/**
+!vendor/
+!vendor/README.md
+!vendor/*.whl
+!tests/
+!tests/*.py
+!fixtures/
+!fixtures/**
+!config.example.json
