@@ -32,7 +32,9 @@ class ConnectionSetup:
     def snapshot(self):
         with self.lock:jobs={k:dict(v) for k,v in self.jobs.items()}
         c=self.s.connections.snapshot();w=self.s.wechat.snapshot();ready=self.receiver_ready()
+        runtime=self.s.callback_runtime.snapshot()
         return {'jobs':jobs,'wechat':w,'connection':c,'receiver_ready':ready,
+                'receiver_detail':runtime.get('detail','') if not ready else '',
                 'bot_ready':bool(c['return_verified'] and ready),'temporary':(urlsplit(c['callback_url']).hostname or '').endswith('.trycloudflare.com'),
                 'flow':self.message_flow(),'callback_history':getattr(self.s.callback_runtime,'callback_history',lambda:[])()}
 
@@ -157,12 +159,21 @@ class ConnectionSetup:
                 if self.s.halt.is_set():return
                 runtime.start({'confirmed':True})
                 deadline=time.monotonic()+60
+                address_error=None
                 while True:
                     r=runtime.snapshot()
-                    if r['callback_url']:break
-                    if not r['running'] or time.monotonic()>deadline:raise Invalid('回传地址尚未生成，请检查网络后点击“准备或恢复连接”')
+                    if r.get('needs_restart'):raise Invalid(r['detail'])
+                    if r['callback_url']:
+                        try:
+                            self.s.connections.set_callback(r['callback_url'])
+                            break
+                        except Invalid as error:
+                            if str(error)!='Webhook 地址或 DNS 无效':raise
+                            address_error=error
+                            self.progress('bot','回传地址已生成，正在等待域名解析生效')
+                    if not r['running'] or time.monotonic()>deadline:
+                        raise Invalid('回传域名尚未解析成功，请稍后点击“准备或恢复连接”' if address_error else '回传地址尚未生成，请检查网络后点击“准备或恢复连接”')
                     if self.s.halt.wait(.5):return
-                self.s.connections.set_callback(r['callback_url'])
             self.progress('bot','回传已准备好。请复制配置说明到 Grok Bot，完成后返回验证连接')
         return self.run('bot',prepare)
 

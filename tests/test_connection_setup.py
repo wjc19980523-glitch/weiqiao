@@ -133,6 +133,17 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(self.setup.snapshot()['bot_ready'])
         self.assertEqual(bot_token(self.directory),'fixture-only-key')
 
+    def test_new_tunnel_waits_for_dns_without_recreating_or_sending_to_bot(self):
+        original=self.conn.set_callback;attempts=[]
+        def delayed(url):
+            attempts.append(url)
+            if len(attempts)==1:raise Invalid('Webhook 地址或 DNS 无效')
+            return original(url)
+        with patch('prepare_callback.prepare'),patch.object(self.conn,'set_callback',side_effect=delayed),patch('connections.call_bot') as remote:
+            self.setup.bot_prepare({'confirmed':True});self.finish('bot')
+        self.assertEqual(len(attempts),2);self.assertEqual(self.runtime.starts,1)
+        self.assertTrue(self.setup.receiver_ready());remote.assert_not_called()
+
     def test_verify_is_idempotent_and_requires_callback_receipt(self):
         self.configure(quick=True);d={'confirmed':True,'request_id':str(uuid.uuid4())}
         self.setup.bot_connect(d);self.assertTrue(self.setup.bot_connect(d)['duplicate'])

@@ -46,9 +46,9 @@ function updateSetup(s){
   }else if(page==='settings'){
     const pending=j.bot?.state==='running',active=setupActive(c);
     $('#setup-after-receiver').hidden=false;
-    $('#setup-status').textContent=s.bot_ready?(s.flow?.pending?`已有 ${s.flow.pending} 条请求尚未完成，正在等待结果或发送回执`:s.flow?.failed?`最近有 ${s.flow.failed} 条请求失败或超时，请查看下方记录`:'Grok Bot 连接已验证，当前无待处理请求'):pending?j.bot.detail:j.bot?.state==='failed'?j.bot.detail:!s.receiver_ready?'请先准备回传连接；下方可填写 Grok 的 POST to 地址和 key':!c.configured?'回传已就绪，请完成 Grok 设置':active?'正在验证 Grok Bot 连接，请等待结果':'等待验证 Grok Bot 连接';
+    $('#setup-status').textContent=s.bot_ready?(s.flow?.pending?`Grok Bot 连接已验证 · 已有 ${s.flow.pending} 条请求尚未完成，正在等待结果或发送回执`:s.flow?.failed?`Grok Bot 连接已验证 · 最近有 ${s.flow.failed} 条历史请求失败或超时，请查看下方记录`:'Grok Bot 连接已验证，当前无待处理请求'):pending?j.bot.detail:j.bot?.state==='failed'?j.bot.detail:!s.receiver_ready?'请先准备回传连接；下方可填写 Grok 的 POST to 地址和 key':!c.configured?'回传已就绪，请完成 Grok 设置':active?'正在验证 Grok Bot 连接，请等待结果':'等待验证 Grok Bot 连接';
     $('#setup-receiver').disabled=setupBusy||pending||!!active;
-    $('#setup-receiver-state').textContent=j.bot?.state==='failed'?j.bot.detail:s.receiver_ready?'回传入口正在运行':pending?j.bot.detail:'回传尚未就绪';
+    $('#setup-receiver-state').textContent=j.bot?.state==='failed'?j.bot.detail:s.receiver_ready?'回传入口正在运行':pending?j.bot.detail:s.receiver_detail||'回传尚未就绪';
     $('#setup-copy').disabled=!s.receiver_ready||pending;
     $('#setup-bot').disabled=setupBusy||pending||!s.receiver_ready||!!active;
     $('#setup-bot-hint').textContent=!s.receiver_ready?'可以先填写；尚未保存。完成第 1 步后，才能保存并验证双向连接。':active?'正在等待本次验证结果，请勿重复提交。':pending?'连接准备中，请稍候。':'填写完成后，点击保存并验证。';

@@ -3,11 +3,26 @@ import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from callback_runtime import CallbackRuntime
+from callback_runtime import CallbackRuntime,tunnel_environment
 from integrations import Invalid
 
 
 class CallbackRuntimeTests(unittest.TestCase):
+    def test_windows_tunnel_uses_existing_proxy_without_changing_environment(self):
+        import os
+        with patch.dict(os.environ,{'KEEP':'yes','TUNNEL_TOKEN':'fixture-secret'},clear=True),patch('callback_runtime.os.name','nt'),patch('callback_runtime.urllib.request.getproxies',return_value={'http':'http://127.0.0.1:7890','https':'http://127.0.0.1:7890'}):
+            env=tunnel_environment()
+            self.assertEqual(env['HTTPS_PROXY'],'http://127.0.0.1:7890')
+            self.assertEqual(env['HTTP_PROXY'],'http://127.0.0.1:7890')
+            self.assertEqual(env['KEEP'],'yes');self.assertNotIn('TUNNEL_TOKEN',env)
+            self.assertNotIn('HTTPS_PROXY',os.environ)
+
+    def test_explicit_proxy_environment_takes_precedence(self):
+        import os
+        with patch.dict(os.environ,{'https_proxy':'http://127.0.0.1:8888'},clear=True),patch('callback_runtime.os.name','nt'),patch('callback_runtime.urllib.request.getproxies',return_value={'https':'http://127.0.0.1:7890'}):
+            env=tunnel_environment()
+            self.assertEqual([v for k,v in env.items() if k.upper()=='HTTPS_PROXY'],['http://127.0.0.1:8888'])
+
     def test_receipts_are_bounded_redacted_metadata_and_survive_restart(self):
         directory=Path(__file__).resolve().parents[1]/'.test-artifacts'/('callback-receipts-'+secrets.token_hex(5))
         runtime=CallbackRuntime(directory,18765)

@@ -42,3 +42,47 @@ class RecoveryTests(unittest.TestCase):
         self.owner.write_text('{}');self.assertFalse(self.runtime.recover(self.url+'/api/connection/result'))
         self.owner.write_text('not json');self.assertFalse(self.runtime.recover(self.url+'/api/connection/result'))
 
+    def test_live_pid_with_deleted_tunnel_is_not_a_usable_receiver(self):
+        self.log.write_text(self.url+'\nINF Registered tunnel connection\nERR Unauthorized: Tunnel not found\n')
+        child=MagicMock();child.poll.return_value=None
+        with patch('owned_process.OwnedProcess',return_value=child),patch('callback_runtime.CallbackServer'),patch('callback_runtime.subprocess.Popen') as spawn:
+            self.assertFalse(self.runtime.recover(self.url+'/api/connection/result'))
+            state=self.runtime.snapshot()
+            self.assertTrue(state['running']);self.assertTrue(state['needs_restart'])
+            self.assertEqual(state['callback_url'],'');self.assertIn('已失效',state['detail'])
+            self.runtime.snapshot();spawn.assert_not_called();child.terminate.assert_not_called()
+            self.runtime.stop()
+
+    def test_explicit_prepare_replaces_deleted_tunnel_but_reuses_healthy_process(self):
+        self.log.write_text(self.url+'\nERR Unauthorized: Tunnel not found\n')
+        child=MagicMock();child.poll.return_value=None
+        fresh=MagicMock();fresh.poll.return_value=None
+        with patch('owned_process.OwnedProcess',return_value=child),patch('callback_runtime.CallbackServer'),patch('callback_runtime.subprocess.Popen',return_value=fresh) as spawn:
+            self.runtime.recover(self.url+'/api/connection/result')
+            self.runtime.start({'confirmed':True})
+            child.terminate.assert_called_once();spawn.assert_called_once()
+            self.assertIs(self.runtime.process,fresh);self.assertFalse(self.runtime.snapshot()['needs_restart'])
+            self.runtime.start({'confirmed':True});spawn.assert_called_once()
+            self.runtime.stop()
+
+    def test_later_registration_clears_error_and_old_registration_does_not(self):
+        child=MagicMock();child.poll.return_value=None
+        self.log.write_text(self.url+'\nINF Registered tunnel connection\nERR Unauthorized: Tunnel not found\n')
+        with patch('owned_process.OwnedProcess',return_value=child),patch('callback_runtime.CallbackServer'):
+            self.runtime.recover(self.url+'/api/connection/result')
+            self.assertTrue(self.runtime.snapshot()['needs_restart'])
+            with self.log.open('a') as f:f.write('INF Registered tunnel connection connection=fixture\n')
+            self.assertFalse(self.runtime.snapshot()['needs_restart'])
+            self.assertEqual(self.runtime.snapshot()['callback_url'],self.url+'/api/connection/result')
+            self.runtime.stop()
+
+    def test_failure_latches_if_rotating_log_tail_contains_only_retries(self):
+        self.log.write_text(self.url+'\nERR Unauthorized: Tunnel not found\n')
+        child=MagicMock();child.poll.return_value=None
+        with patch('owned_process.OwnedProcess',return_value=child),patch('callback_runtime.CallbackServer'):
+            self.runtime.recover(self.url+'/api/connection/result')
+            with self.log.open('a') as f:f.write('INF Retrying connection\n'*4000)
+            self.assertTrue(self.runtime.snapshot()['needs_restart'])
+            self.assertEqual(self.runtime.snapshot()['callback_url'],'')
+            self.runtime.stop()
+
