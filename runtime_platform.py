@@ -15,11 +15,15 @@ CF_SHA256 = ('97e24268d9704a570fab276293028f3580ae2c7d5d2678621a4809e90f776a5e' 
 CF_ARCHIVE_SHA256 = '8c2f90277ef06a6080bb40b964d33f09f1188102f8798f2e344174b6cf41accf'
 
 
+class UnsupportedPlatform(ValueError):
+    """A known platform limitation, safe to explain in the connection wizard."""
+
+
 def require_supported():
     machine = platform.machine().lower()
     if not ((sys.platform == 'win32' and machine in ('amd64', 'x86_64')) or
             (sys.platform == 'darwin' and machine in ('arm64', 'aarch64'))):
-        raise ValueError('此版本支持 Windows x64 和 Apple 芯片 Mac')
+        raise UnsupportedPlatform('此版本的自动组件准备仅支持 Windows x64 和 Apple 芯片 Mac；Ubuntu / Linux 服务器尚未适配')
 
 
 def default_data_dir():

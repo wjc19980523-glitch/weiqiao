@@ -160,6 +160,20 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.setup.jobs['bot']['state'],'failed')
         self.assertNotIn('fixture-secret',json.dumps(self.setup.snapshot()))
 
+    def test_unsupported_tunnel_explains_fixed_callback_without_changing_config(self):
+        self.configure(quick=True)
+        before=self.conn.profile()
+        with patch('runtime_platform.sys.platform','linux'),patch('prepare_callback.urllib.request.urlopen') as download,patch('connections.call_bot') as remote:
+            self.setup.bot_prepare({'confirmed':True})
+            for thread in self.setup.threads:thread.join(3)
+        self.assertEqual(self.setup.jobs['bot']['state'],'failed')
+        self.assertIn('固定 HTTPS 回传地址',self.setup.jobs['bot']['detail'])
+        self.assertIn('Ubuntu / Linux',self.setup.jobs['bot']['detail'])
+        self.assertEqual(self.conn.profile(),before)
+        self.assertEqual(bot_token(self.directory),'fixture-only-key')
+        self.assertEqual(self.runtime.starts,0)
+        download.assert_not_called();remote.assert_not_called()
+
     def test_old_verification_does_not_hide_pending_message_flow(self):
         self.configure(quick=True)
         self.setup.bot_connect({'confirmed':True,'request_id':str(uuid.uuid4())})

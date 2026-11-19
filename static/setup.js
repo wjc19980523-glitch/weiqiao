@@ -12,9 +12,9 @@ function installConnectionWizard(){
   };
   views.settings=()=>{
     setupSnapshot=state.connection_setup;const s=setupSnapshot,c=s.connection;
-    const steps=panel('1. 准备连接',`<button id="setup-receiver" class="primary">准备或恢复连接</button><p id="setup-receiver-state" class="muted"></p><details class="connect-advanced"><summary>使用固定回传地址</summary><label>HTTPS 结果接收地址<input id="setup-fixed-url" type="url" placeholder="https://你的域名/api/connection/result" value="${esc(c.callback_url&&!s.temporary?c.callback_url:'')}"></label><p class="tiny muted">已有固定域名时填写，转发到本机 18769 端口。留空沿用当前连接。</p></details>`)
+    const steps=panel('1. 准备回传连接',`<button id="setup-receiver" class="primary">准备或恢复连接</button><p id="setup-receiver-state" class="muted"></p><details class="connect-advanced"><summary>已有网站域名？使用固定回传地址</summary><label>HTTPS 结果接收地址<input id="setup-fixed-url" type="url" placeholder="https://你的域名/api/connection/result" value="${esc(c.callback_url&&!s.temporary?c.callback_url:'')}"></label><p class="tiny muted">这是平台接收 Grok 结果的地址，不是 Grok 的 POST to 地址。网站部署需将回传接口转发到运行平台的主机 18769 端口；仅能打开网站不代表回传已接通。留空沿用当前连接。</p></details>`)
       +`<div id="setup-after-receiver">`+panel('2. 把说明发给 Grok',`<p>复制后粘贴到 Grok Bot 对话，让它完成微信桥接设置。</p><div class="actions"><button id="setup-copy">复制配置说明</button><span id="setup-copy-result" class="muted" role="status"></span></div><details class="connect-advanced"><summary>查看配置说明</summary><textarea id="setup-instructions" readonly aria-label="Grok 配置说明"></textarea></details><p id="setup-address-note" class="tiny muted"></p>`)
-      +panel('3. 保存并验证',`<p>在 Grok 的 Routine → Webhook 中复制地址和 key，填到这里。</p><form id="setup-bot-form"><label>Bot 名称<input name="name" required maxlength="80" value="${esc(c.name||'Grok Bot')}"></label><label>POST to 地址<input name="url" type="url" required autocomplete="off" value="${esc(c.url)}" placeholder="粘贴 Grok 的 HTTPS 地址"></label><label>key<input name="key" type="password" maxlength="8192" autocomplete="new-password" placeholder="${c.key_configured?'已保存，留空继续使用':'粘贴 key'}"></label><button id="setup-bot" class="primary">保存并验证</button><p class="tiny muted">会向 Grok 提交一次连接验证，可能使用 Bot 额度。</p></form>`)+`</div>`;
+      +panel('3. 填写 Grok 地址和 key',`<p>在 Grok 的 Routine → Webhook 中复制 POST to 地址和 key，填到这里。</p><form id="setup-bot-form"><label>Bot 名称<input name="name" required maxlength="80" value="${esc(c.name||'Grok Bot')}"></label><label>POST to 地址<input name="url" type="url" required autocomplete="off" value="${esc(c.url)}" placeholder="粘贴 Grok 的 HTTPS 地址"></label><label>key<input name="key" type="password" maxlength="8192" autocomplete="new-password" placeholder="${c.key_configured?'已保存，留空继续使用':'粘贴 key'}"></label><p id="setup-bot-hint" class="muted" role="status"></p><button id="setup-bot" class="primary" aria-describedby="setup-bot-hint">保存并验证</button><p class="tiny muted">会向 Grok 提交一次连接验证，可能使用 Bot 额度。</p></form>`)+`</div>`;
     return `<div id="setup-status" class="setup-status" role="status" aria-live="polite"></div><div class="setup-layout"><div>`
       +(s.bot_ready?fold('修改或恢复连接',steps,!s.receiver_ready):steps)
       +`<div id="setup-bot-result" class="report" role="status" aria-live="polite"></div><button id="setup-close" hidden>结束本次等待</button>`
@@ -45,12 +45,13 @@ function updateSetup(s){
 
   }else if(page==='settings'){
     const pending=j.bot?.state==='running',active=setupActive(c);
-    $('#setup-after-receiver').hidden=!s.receiver_ready;
-    $('#setup-status').textContent=s.bot_ready?(s.flow?.pending?`已有 ${s.flow.pending} 条请求尚未完成，正在等待结果或发送回执`:s.flow?.failed?`最近有 ${s.flow.failed} 条请求失败或超时，请查看下方记录`:'Grok Bot 连接已验证，当前无待处理请求'):pending?j.bot.detail:!s.receiver_ready?'请先准备回传连接':!c.configured?'回传已就绪，请完成 Grok 设置':active?'正在验证 Grok Bot 连接，请等待结果':'等待验证 Grok Bot 连接';
+    $('#setup-after-receiver').hidden=false;
+    $('#setup-status').textContent=s.bot_ready?(s.flow?.pending?`已有 ${s.flow.pending} 条请求尚未完成，正在等待结果或发送回执`:s.flow?.failed?`最近有 ${s.flow.failed} 条请求失败或超时，请查看下方记录`:'Grok Bot 连接已验证，当前无待处理请求'):pending?j.bot.detail:j.bot?.state==='failed'?j.bot.detail:!s.receiver_ready?'请先准备回传连接；下方可填写 Grok 的 POST to 地址和 key':!c.configured?'回传已就绪，请完成 Grok 设置':active?'正在验证 Grok Bot 连接，请等待结果':'等待验证 Grok Bot 连接';
     $('#setup-receiver').disabled=setupBusy||pending||!!active;
     $('#setup-receiver-state').textContent=j.bot?.state==='failed'?j.bot.detail:s.receiver_ready?'回传入口正在运行':pending?j.bot.detail:'回传尚未就绪';
     $('#setup-copy').disabled=!s.receiver_ready||pending;
     $('#setup-bot').disabled=setupBusy||pending||!s.receiver_ready||!!active;
+    $('#setup-bot-hint').textContent=!s.receiver_ready?'可以先填写；尚未保存。完成第 1 步后，才能保存并验证双向连接。':active?'正在等待本次验证结果，请勿重复提交。':pending?'连接准备中，请稍候。':'填写完成后，点击保存并验证。';
     $('#setup-close').hidden=!active;$('#setup-close').disabled=setupBusy;
     const instructions=$('#setup-instructions');if(instructions.dataset.url!==c.callback_url){instructions.value=c.callback_url?routineInstructions(c):'请先完成第 1 步。';instructions.dataset.url=c.callback_url}
     $('#setup-address-note').textContent=s.temporary?'当前使用临时回传地址；通道重建后地址可能改变，需要重新复制说明到 Grok。':'固定地址保持不变时，通常无需重复修改 Grok 配置。';

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from db import log
 from integrations import Invalid
+from runtime_platform import UnsupportedPlatform
 from service import string
 
 
@@ -61,7 +62,11 @@ class ConnectionSetup:
                     action()
                     with self.lock:self.jobs[kind]['state']='done'
                 except Exception as error:
-                    detail=str(error) if isinstance(error,Invalid) else '连接准备未完成，请检查网络和本机服务后重试；原账号及配置已保留'
+                    if isinstance(error,UnsupportedPlatform):
+                        detail=('当前系统不支持自动准备临时回传。服务器部署请配置固定 HTTPS 回传地址，并检查回传接口的反向代理；本地版尚未完成 Ubuntu / Linux 适配'
+                                if kind=='bot' else str(error))
+                    else:
+                        detail=str(error) if isinstance(error,Invalid) else '连接准备未完成，请检查网络和本机服务后重试；原账号及配置已保留'
                     with self.lock:self.jobs[kind]={'state':'failed','detail':detail}
                     with self.s.store.tx() as c:log(c,'setup.failed','step='+kind,'WARN')
             thread=threading.Thread(target=work,daemon=True,name='connection-'+kind)
