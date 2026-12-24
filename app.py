@@ -70,7 +70,7 @@ class ConsoleServer(ThreadingHTTPServer):
         if not demo:self.setup.restore_fixed_receiver()
 
     def worker(self):
-        while not self.halt.wait(.3):
+        while not self.halt.wait(.5):
             try:
                 self.connections.tick()
                 self.service.tick()
@@ -81,7 +81,7 @@ class ConsoleServer(ThreadingHTTPServer):
                     log(c,'worker.error','任务执行异常；检查本地配置','ERROR')
 
     def wechat_worker(self):
-        while not self.halt.wait(.25):
+        while not self.halt.wait(.4):
             try:
                 if hasattr(self.bridge, 'core_features'):
                     self.bridge.core_features.prepare_receive()
@@ -97,7 +97,7 @@ class ConsoleServer(ThreadingHTTPServer):
         from reminder_dispatcher import ReminderDispatcher
         dispatcher=ReminderDispatcher()
         try:
-            while not self.halt.wait(.25):
+            while not self.halt.wait(1.0):
                 dispatcher.tick((('primary',self),*self.workspaces.items()))
         finally:dispatcher.close()
 
@@ -239,11 +239,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not match:raise Invalid('群工作区地址无效')
                 scoped='/api'+match[2]
                 allowed=(scoped in {'/api/state','/api/messages','/api/groups','/api/rules','/api/tasks','/api/reports/preview','/api/simulate','/api/bridge','/api/connection','/api/wechat','/api/wechat/draft','/api/wechat/send','/api/wechat/pause','/api/bridge/config','/api/bridge/capability-test'}
-                    or any(scoped.startswith(prefix) for prefix in ('/api/media','/api/context','/api/reminders','/api/real-reports','/api/report-image/','/api/feedback/')))
+                    or any(scoped.startswith(prefix) for prefix in ('/api/media','/api/context','/api/reminders','/api/real-reports','/api/report-image/','/api/feedback/','/api/welcome','/api/relay','/api/shares')))
                 if not allowed:raise Invalid('此项为账号共用设置，请切回主工作区操作')
                 self.server=self.root_server.workspaces.selected(match[1]);self.workspace_id=match[1];path=scoped
-                if self.server.wechat.profile().get('target_kind')=='direct' and any(path.startswith(prefix) for prefix in ('/api/real-reports','/api/report-image/','/api/feedback/')):
-                    raise Invalid('群日报和讨论反馈不用于私聊')
+                if self.server.wechat.profile().get('target_kind')=='direct' and any(path.startswith(prefix) for prefix in ('/api/real-reports','/api/report-image/','/api/feedback/','/api/welcome','/api/relay','/api/shares')):
+                    raise Invalid('群日报、讨论反馈、新人欢迎、外部 Bot 投递和文章视频点评不用于私聊')
             if not self.root_server.demo and path in {'/api/simulate','/api/mock-bot','/api/inbound','/api/bot/callback',
                     '/api/tasks','/api/reports/preview','/api/rules','/api/bridge/capability-test','/api/media/test','/api/real-reports/sample'}:
                 return self.reply(404, {'error':'接口不存在'})
@@ -328,6 +328,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,self.server.bridge.preferences.snapshot())
         if path == '/api/reminders':
             return self.reply(200,self.server.bridge.reminders.snapshot())
+        if path == '/api/welcome':
+            return self.reply(200,self.server.bridge.welcome.snapshot())
+        if path == '/api/relay':
+            return self.reply(200,self.server.bridge.relay.snapshot())
+        if path == '/api/shares':
+            return self.reply(200,self.server.bridge.shares.snapshot())
         if path == '/api/state':
             connection=self.server.connections.snapshot()
             wechat=self.server.wechat.snapshot()
@@ -382,6 +388,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/bridge/result':
             d=self.read_body()
             return self.reply(200,self.root_server.workspaces.for_job(d.get('correlation_id')).receive_result(d,self.headers.get('Authorization','')))
+        if path == '/api/relay/publish':
+            from callback_auth import bearer_token
+            auth=self.headers.get('Authorization','')
+            tok=bearer_token(auth)
+            target_view=None
+            if tok:
+                for _,view in (('primary',self.root_server),*self.root_server.workspaces.items()):
+                    if view.bridge.relay.matches_token(tok):
+                        target_view=view
+                        break
+            if target_view is None:
+                raise PermissionError('投递密钥无效或已重置')
+            return self.reply(200,target_view.bridge.relay.publish(self.read_body(),auth,self.headers.get('Idempotency-Key','')))
         # Authenticate before parsing or processing inbound messages.
         if path in ('/api/inbound','/api/bot/callback','/api/mock-bot'):
             self.require_token({'/api/inbound':'INBOUND_TOKEN','/api/bot/callback':'BOT_CALLBACK_TOKEN','/api/mock-bot':'BOT_WEBHOOK_TOKEN'}[path])
@@ -448,6 +467,47 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,self.server.bridge.capability_test(d))
         if path == '/api/feedback/config':
             return self.reply(200,self.server.bridge.feedback.configure(d))
+        if path == '/api/welcome/config':
+            apply_all = d.pop('apply_all', False)
+            if type(apply_all) is not bool:
+                raise Invalid('同步范围参数无效')
+            result = self.server.bridge.welcome.configure(d)
+            if apply_all:
+                for _, view in (('primary', self.root_server), *self.root_server.workspaces.items()):
+                    if view is self.server:
+                        continue
+                    w = view.wechat.profile()
+                    if w.get('target_kind') == 'direct' or not w.get('target'):
+                        continue
+                    try:
+                        view.bridge.welcome.configure({
+                            'enabled': d['enabled'],
+                            'templates': d['templates'],
+                            'group_id': w['target'],
+                            'confirmed': True,
+                        })
+                    except Invalid:
+                        pass
+            return self.reply(200, result)
+        if path == '/api/relay/config':
+            return self.reply(200,self.server.bridge.relay.configure(d))
+        if path == '/api/shares/config':
+            apply_all = d.pop('apply_all', False)
+            if type(apply_all) is not bool:
+                raise Invalid('同步范围参数无效')
+            result = self.server.bridge.shares.configure(d)
+            if apply_all:
+                for _, view in (('primary', self.root_server), *self.root_server.workspaces.items()):
+                    if view is self.server:
+                        continue
+                    w = view.wechat.profile()
+                    if w.get('target_kind') == 'direct' or not w.get('target'):
+                        continue
+                    try:
+                        view.bridge.shares.configure(dict(d, group_id=w['target'], confirmed=True))
+                    except Invalid:
+                        pass
+            return self.reply(200, result)
         if path in ('/api/reminders/config','/api/reminders/cancel'):
             return self.reply(200,{'/api/reminders/config':self.server.bridge.reminders.configure,
                                    '/api/reminders/cancel':self.server.bridge.reminders.cancel}[path](d))

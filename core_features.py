@@ -49,21 +49,34 @@ class CoreFeatures:
                 return
             # A selected target is the enrollment boundary. Never enable other
             # discovered rooms or a stale binding belonging to another account.
-            if not any(r['id'] == w['target'] and r['name'] == w['expected_group'] for r in w['rooms']):
+            matched = next((r for r in w['rooms'] if r['id'] == w['target']), None)
+            if not matched:
                 self.detail = '等待核对已接入群的身份'
                 return
-            gid = 'wechat:' + w['target']
-            with b.db.tx() as c:
-                group = c.execute('SELECT * FROM groups WHERE id=? AND account_id=?', (gid, ACCOUNT)).fetchone()
-                if not group:
-                    self.detail = '等待恢复已接入的群记录'
-                    return
-                if not group['enabled'] or not group['allow_reply']:
-                    c.execute('UPDATE groups SET enabled=1,allow_reply=1 WHERE id=?', (gid,))
-                    log(c, 'core.enabled', '已接入群的基础收发自动启用')
-                if not w['receive_enabled']:
-                    w.update(receive_enabled=True, receive_since=time.time())
+            if matched['name'] and matched['name'] != w['expected_group']:
+                with b.db.tx() as c:
+                    w = b.wechat.profile(c)
+                    w['expected_group'] = matched['name']
                     b.wechat.save(w, c)
+                    c.execute('UPDATE groups SET name=? WHERE id=? AND account_id=?', (matched['name'], 'wechat:' + w['target'], ACCOUNT))
+                    log(c, 'core.group_renamed', f"已同步更新群名称：{matched['name']}")
+            gid = 'wechat:' + w['target']
+            groups = b.db.rows('SELECT * FROM groups WHERE id=? AND account_id=?', (gid, ACCOUNT))
+            if not groups:
+                self.detail = '等待恢复已接入的群记录'
+                return
+            if not groups[0]['enabled'] or not groups[0]['allow_reply'] or not w['receive_enabled']:
+                with b.db.tx() as c:
+                    group = c.execute('SELECT * FROM groups WHERE id=? AND account_id=?', (gid, ACCOUNT)).fetchone()
+                    if not group:
+                        self.detail = '等待恢复已接入的群记录'
+                        return
+                    if not group['enabled'] or not group['allow_reply']:
+                        c.execute('UPDATE groups SET enabled=1,allow_reply=1 WHERE id=?', (gid,))
+                        log(c, 'core.enabled', '已接入群的基础收发自动启用')
+                    if not w['receive_enabled']:
+                        w.update(receive_enabled=True, receive_since=time.time())
+                        b.wechat.save(w, c)
             context = b.context.profile()
             if not (context['enabled'] and context['documents'] and context['wxid'] == w['wxid'] and context['group_id'] == w['target']):
                 b.context.configure(dict(enabled=True, documents=True, group_id=w['target'], confirmed=True))

@@ -107,8 +107,8 @@ def _operation(value, expected=None, kind=None):
 
 class AgentWeChatAdapter:
     capabilities = {'text': True, 'image': True, 'voice': True}
-    poll_attempts = 4
-    poll_delay = 0.2
+    poll_attempts = 60
+    poll_delay = 0.25
 
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
@@ -128,10 +128,15 @@ class AgentWeChatAdapter:
         segment = r'[A-Za-z0-9_.~%\-]{1,1536}'
         qr = re.fullmatch(re.escape(PREFIX) + r'/operations/' + segment + r'/qr', route) is not None
         content_route = re.fullmatch(re.escape(PREFIX) + r'/media/' + segment + r'/content', route) is not None
+        avatar_route = re.fullmatch(re.escape(PREFIX) + r'/avatars/' + segment, route) is not None
         allowed = False
         if method == 'GET':
             allowed = route in {'/v1/status', '/v1/accounts', PREFIX, PREFIX + '/capabilities'}
             if route == PREFIX + '/groups':
+                allowed = set(query) <= {'cursor', 'limit'} and query.get('limit') == '200'
+                if 'cursor' in query and not _string(query['cursor'], 1024):
+                    allowed = False
+            elif re.fullmatch(re.escape(PREFIX) + r'/groups/' + segment + r'/members', route):
                 allowed = set(query) <= {'cursor', 'limit'} and query.get('limit') == '200'
                 if 'cursor' in query and not _string(query['cursor'], 1024):
                     allowed = False
@@ -145,7 +150,7 @@ class AgentWeChatAdapter:
                     _cursor(query['after'])
             elif qr:
                 allowed = set(query) == {'generation'} and re.fullmatch(r'[0-9]{1,10}', query['generation']) is not None
-            elif content_route or re.fullmatch(re.escape(PREFIX)+r'/messages/'+segment+r'/media',route):
+            elif content_route or avatar_route or re.fullmatch(re.escape(PREFIX)+r'/messages/'+segment+r'/media',route):
                 allowed = not query
             elif re.fullmatch(re.escape(PREFIX) + r'/(?:operations|messages|sends|jobs)/' + segment, route):
                 allowed = not query
@@ -153,11 +158,13 @@ class AgentWeChatAdapter:
                 allowed = False
         elif method == 'POST':
             allowed = route in {'/v1/accounts', PREFIX + '/login-attempts', PREFIX + '/sends', PREFIX + '/group-sync', PREFIX + '/uploads'} and not query
+            if re.fullmatch(re.escape(PREFIX)+r'/groups/'+segment+r'/members/refresh',route):allowed=not query
+            if re.fullmatch(re.escape(PREFIX)+r'/avatars/'+segment+r'/refresh',route):allowed=not query
             if re.fullmatch(re.escape(PREFIX)+r'/messages/'+segment+r'/media-transfers',route):allowed=not query
             if re.fullmatch(re.escape(PREFIX)+r'/jobs/'+segment+r'/(?:retry|cancel)',route):allowed=not query
         elif method == 'DELETE':
             allowed = re.fullmatch(re.escape(PREFIX) + r'/operations/' + segment, route) is not None and not query
-        if not allowed or (raw and not (method == 'GET' and ((raw is True and qr) or (raw=='file' and content_route)))):
+        if not allowed or (raw and not (method == 'GET' and ((raw is True and qr) or (raw=='file' and content_route) or (raw=='avatar' and avatar_route)))):
             raise Invalid('本地接入路径未列入允许范围')
 
     def request(self, method, path, body=None, key=None, raw=False, image=None, media=None):
@@ -200,7 +207,7 @@ class AgentWeChatAdapter:
             payload=(('--'+boundary+'\r\nContent-Disposition: form-data; name="file"; filename="reply.'+TYPES[media['mime']][1]+'"\r\nContent-Type: '+media['mime']+'\r\n\r\n').encode()+media['data']+('\r\n--'+boundary+'--\r\n').encode())
         # Direct HTTPConnection has no environment proxy, DNS host choice or redirects.
         connection = http.client.HTTPConnection('127.0.0.1', 18768, timeout=5)
-        headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/octet-stream' if raw=='file' else 'image/png' if raw else 'application/json'}
+        headers = {'Authorization': 'Bearer ' + token, 'Accept': 'image/*' if raw=='avatar' else 'application/octet-stream' if raw=='file' else 'image/png' if raw else 'application/json'}
         if payload is not None:
             headers['Content-Type'] = 'multipart/form-data; boundary='+boundary if image is not None or media is not None else 'application/json'
         if key is not None:
@@ -208,7 +215,7 @@ class AgentWeChatAdapter:
         try:
             connection.request(method, path, payload, headers)
             response = connection.getresponse()
-            limit=10*1024*1024 if raw=='file' else MAX_RESPONSE
+            limit=25*1024*1024 if raw=='file' else MAX_RESPONSE
             content = response.read(limit + 1)
             if len(content) > limit:
                 raise ProtocolError('本地接入响应超出大小上限')
@@ -231,6 +238,10 @@ class AgentWeChatAdapter:
             content_type = response.getheader('Content-Type', '').split(';', 1)[0].strip().lower()
             if raw=='file':
                 if response.status!=200:raise ProtocolError('附件响应不完整')
+                return content
+            if raw=='avatar':
+                if response.status!=200 or not content_type.startswith('image/') or not content:
+                    raise ProtocolError('头像响应无效')
                 return content
             if raw:
                 if content_type != 'image/png' or not content.startswith(b'\x89PNG\r\n\x1a\n') or len(content) < 33:
@@ -343,6 +354,76 @@ class AgentWeChatAdapter:
         raise ProtocolError('群列表超过单次读取上限；未把部分列表当作完整同步')
 
     @staticmethod
+    def _valid_member_id(value):
+        return (isinstance(value, str) and value != 'notify@all'
+                and not value.endswith('@chatroom')
+                and re.fullmatch(r'[A-Za-z0-9_.-]{1,150}(?:@[A-Za-z0-9_.-]{1,64})?', value) is not None)
+
+    def group_members(self, room_id):
+        if not valid_id(room_id, group=True):
+            raise Invalid('群 ID 无效')
+        members, seen, cursors = [], set(), set()
+        cursor = None
+        for _ in range(20):
+            query = {'limit': '200'}
+            if cursor is not None:
+                query['cursor'] = cursor
+            value = self.request('GET', PREFIX + '/groups/' + _segment(room_id) + '/members?' + urlencode(query))
+            items = value.get('items')
+            if not isinstance(items, list) or len(items) > 200:
+                raise ProtocolError('群成员列表格式不兼容')
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ProtocolError('群成员条目格式不兼容')
+                if item.get('deleted') is True:
+                    continue
+                uid = item.get('id')
+                if not self._valid_member_id(uid) or item.get('username') != uid:
+                    raise ProtocolError('群成员身份标识无效')
+                if uid in seen:
+                    continue
+                seen.add(uid)
+                name = item.get('mentionName') or item.get('roomDisplayName') or item.get('nickname') or item.get('displayName') or uid
+                members.append({'id': uid, 'mention_name': str(name)[:120]})
+            if 'nextCursor' not in value:
+                raise ProtocolError('群成员分页缺少游标状态')
+            cursor = value['nextCursor']
+            if cursor is None:
+                return members
+            if not _string(cursor, 1024) or cursor in cursors:
+                raise ProtocolError('群成员分页游标无效或重复')
+            cursors.add(cursor)
+        raise ProtocolError('群成员列表超过单次读取上限')
+
+    def refresh_group_members(self, room_id):
+        if not valid_id(room_id, group=True):
+            raise Invalid('群 ID 无效')
+        return self.request('POST', PREFIX + '/groups/' + _segment(room_id) + '/members/refresh', {})
+
+    def member_avatar(self, member_id, room_id='', *, refresh=True):
+        if not self._valid_member_id(member_id):
+            return None
+        path = PREFIX + '/avatars/' + _segment(member_id)
+        try:
+            return self.request('GET', path, raw='avatar')
+        except (ProtocolError, Invalid):
+            if not refresh:
+                return None
+        try:
+            body = {'roomId': room_id} if room_id and valid_id(room_id, group=True) else {}
+            op = self.request('POST', path + '/refresh', body)
+            op_id = op.get('id') if isinstance(op, dict) else None
+            if _string(op_id):
+                for _ in range(12):
+                    status = self.request('GET', PREFIX + '/operations/' + _segment(op_id))
+                    if status.get('state') not in ('queued', 'running', 'starting', 'pending'):
+                        break
+                    time.sleep(0.25)
+            return self.request('GET', path, raw='avatar')
+        except (ProtocolError, Invalid):
+            return None
+
+    @staticmethod
     def contact_record(item):
         if not isinstance(item,dict) or not valid_id(item.get('id')) or item.get('username')!=item['id']:
             raise ProtocolError('联系人身份字段不匹配')
@@ -410,6 +491,11 @@ class AgentWeChatAdapter:
                 data['origin'] = item['data']['origin']
             if item['data'].get('direction') in ('incoming', 'outgoing'):
                 data['direction'] = item['data']['direction']
+            if type(item['data'].get('membersRefreshed')) is bool:
+                data['membersRefreshed'] = item['data']['membersRefreshed']
+            control = item['data'].get('control')
+            if isinstance(control, dict) and type(control.get('messageType')) is int:
+                data['controlMessageType'] = control['messageType']
             if item['kind'] == 'message.committed' and not {'messageId', 'threadId'} <= data.keys():
                 raise ProtocolError('新消息事件缺少群或消息标识')
             safe.append({'cursor': item['cursor'], 'kind': item['kind'], 'data': data})
@@ -425,7 +511,21 @@ class AgentWeChatAdapter:
         allowed = ('id', 'accountId', 'threadId', 'serverId', 'senderId', 'type', 'direction', 'createdAt')
         safe = {name: value.get(name) for name in allowed}
         safe['appMessageType']=value.get('appMessageType') if type(value.get('appMessageType')) is int else None
-        safe['body'] = value.get('body') if value.get('type')==1 or (value.get('type')==49 and safe['appMessageType'] in (6,57)) else None
+        raw_body = value.get('body')
+        if value.get('type')==1 or (value.get('type')==49 and safe['appMessageType'] in (5,6,51,57)):
+            safe['body'] = raw_body[:4000] if isinstance(raw_body, str) else None
+        else:
+            safe['body'] = None
+        link_ref = value.get('link')
+        if isinstance(link_ref, dict) and value.get('type') == 49 and safe['appMessageType'] in (5, 51):
+            safe_link = {}
+            for lk, lim in (('title', 300), ('description', 2000), ('sourceName', 160), ('url', 1200)):
+                lv = link_ref.get(lk)
+                if isinstance(lv, str) and lv.strip():
+                    safe_link[lk] = lv.strip()[:lim]
+            safe['link'] = safe_link or None
+        else:
+            safe['link'] = None
         quote_ref=value.get('quote')
         if isinstance(quote_ref,dict) and _decimal(quote_ref.get('serverId')) and quote_ref.get('state')!='recalled':safe['quote']={'serverId':quote_ref['serverId']}
         if value.get('recall') is not None:safe['recalled']=True;safe['body']='[消息已撤回]'
@@ -452,17 +552,18 @@ class AgentWeChatAdapter:
         return files
 
     def media_assets(self,message_id,kind):
-        if kind not in ('image','voice'):raise Invalid('媒体类型不支持')
+        if kind not in ('image','voice','video'):raise Invalid('媒体类型不支持')
         value=self.request('GET',PREFIX+'/messages/'+_segment(message_id)+'/media')
         items=value.get('items')
         if not isinstance(items,list) or len(items)>20:raise ProtocolError('媒体附件列表无效')
+        max_bytes = 25*1024*1024 if kind=='video' else 10*1024*1024
         result=[]
         for a in items:
             if not isinstance(a,dict) or a.get('accountId')!=NATIVE_ACCOUNT or a.get('messageId')!=message_id:raise ProtocolError('媒体归属不匹配')
             if a.get('kind')!=kind:continue
             if not _string(a.get('id')) or a.get('state') not in ('pending','available','expired','unsupported','failed'):raise ProtocolError('媒体状态无效')
             size=a.get('byteLength') if a['state']=='available' else a.get('advertisedByteLength')
-            if size is not None and (type(size) is not int or not 0<size<=10*1024*1024):raise Invalid('媒体超过 10 MiB 或大小无效')
+            if size is not None and (type(size) is not int or not 0<size<=max_bytes):raise Invalid(f'媒体超过 {max_bytes//(1024*1024)} MiB 或大小无效')
             if a['state']=='available' and (size is None or not isinstance(a.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',a['sha256'])):raise ProtocolError('媒体完整性信息缺失')
             if a.get('variant') not in ('thumbnail','standard','original','normal','encoded'):raise ProtocolError('媒体副本类型无效')
             result.append({'id':a['id'],'kind':kind,'state':a['state'],'size':size,'sha256':a.get('sha256'),
@@ -601,7 +702,7 @@ class AgentWeChatAdapter:
     def image_job(self, identity, source, target):
         return self.validate_image_job(self.request('GET', PREFIX + '/jobs/' + _segment(identity)), source, target, identity)
 
-    def send(self, kind, wxid, target, text, idempotency_key, *, quote=None):
+    def send(self, kind, wxid, target, text, idempotency_key, *, quote=None, mentions=None):
         if kind != 'text':
             raise Unsupported('此入口仅支持文字；图片与语音须通过受控媒体草稿发送')
         if not valid_id(wxid) or not (valid_id(target, group=True) or valid_id(target)):
@@ -611,6 +712,13 @@ class AgentWeChatAdapter:
             self.contact(target)
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
             raise Invalid('待发送文字须为 1–2000 字符')
+        if mentions is not None:
+            if not valid_id(target, group=True):
+                raise Invalid('仅微信群聊支持 @ 成员')
+            if (not isinstance(mentions, (list, tuple)) or not 1 <= len(mentions) <= 20
+                    or len(set(mentions)) != len(mentions)
+                    or any(not self._valid_member_id(uid) or uid == wxid for uid in mentions)):
+                raise Invalid('@ 成员列表无效')
         if quote is not None:
             if not isinstance(quote,dict) or set(quote)!={'messageId','serverId'} or not _string(quote['messageId']) or not _decimal(quote['serverId']):
                 raise Invalid('引用消息编号无效')
@@ -624,6 +732,7 @@ class AgentWeChatAdapter:
             raise ProtocolError('小号身份或在线状态不匹配，未提交发送')
         body={'threadId':target,'text':text}
         if quote is not None:body['quote']=dict(quote)
+        if mentions is not None:body['mentions']={'userIds':list(mentions)}
         result = self.request('POST', PREFIX + '/sends', body, key=idempotency_key)
         send_id = result.get('id')
         if not _string(send_id):
@@ -635,7 +744,7 @@ class AgentWeChatAdapter:
                 if not _decimal(result.get('serverId')):
                     raise ProtocolError('发送回执缺少可靠的服务端消息 ID；请在微信核对')
                 return result['serverId']
-            if not isinstance(result.get('state'), str) or result['state'] not in {'queued', 'submitting'} or attempt == self.poll_attempts:
+            if not isinstance(result.get('state'), str) or result['state'] not in {'queued', 'submitting', 'running'} or attempt == self.poll_attempts:
                 break
             time.sleep(self.poll_delay)
             result = self.request('GET', PREFIX + '/sends/' + _segment(send_id))
@@ -650,8 +759,9 @@ def normalize_native_message(item, wxid, target, since, *, direct=False):
         raise Invalid('接收起始时间无效')
     if item.get('accountId') != NATIVE_ACCOUNT or item.get('threadId') != target:
         return None
-    kind = {1: 'text', 3: 'image', 34: 'voice'}.get(item.get('type')) if type(item.get('type')) is int else None
-    if item.get('type')==49 and item.get('appMessageType') in (6,57):kind='file' if item['appMessageType']==6 else 'text'
+    kind = {1: 'text', 3: 'image', 34: 'voice', 43: 'video'}.get(item.get('type')) if type(item.get('type')) is int else None
+    if item.get('type')==49 and item.get('appMessageType') in (5,6,51,57):
+        kind = {5: 'article', 6: 'file', 51: 'channel', 57: 'text'}[item['appMessageType']]
     if item.get('recalled'):return None
     if kind is None:
         return None
@@ -677,7 +787,20 @@ def normalize_native_message(item, wxid, target, since, *, direct=False):
     own = direction == 'outgoing' or sender == wxid
     mentions = item.get('mentions')
     mentioned = isinstance(mentions, dict) and mentions.get('state') == 'known' and mentions.get('self') is True
-    text = item.get('body') if kind == 'text' else {'image': '【图片消息：未下载】', 'voice': '【语音消息：未转录】','file':'【文件消息：等待明确读取请求】'}[kind]
+    if kind == 'text':
+        text = item.get('body')
+    elif kind == 'article':
+        lk = item.get('link') if isinstance(item.get('link'), dict) else {}
+        parts = [p for p in (lk.get('title'), lk.get('sourceName'), lk.get('url')) if isinstance(p, str) and p.strip()]
+        text = '【公众号/链接】' + (' · '.join(parts[:2]) + ('\n' + parts[2] if len(parts) > 2 else '') if parts else (item.get('body') or '链接分享'))
+        text = text[:4000]
+    elif kind == 'channel':
+        lk = item.get('link') if isinstance(item.get('link'), dict) else {}
+        src = lk.get('sourceName') or ''
+        desc = lk.get('description') or item.get('body') or '视频号分享'
+        text = ('【视频号】' + (src + '：' if src else '') + str(desc))[:4000]
+    else:
+        text = {'image': '【图片消息：未下载】', 'voice': '【语音消息：未转录】', 'file': '【文件消息：等待明确读取请求】', 'video': '【视频消息】'}[kind]
     if not isinstance(text, str) or len(text) > 8000:
         raise Invalid('消息正文缺失或超出存储上限')
     return {'account_id': ACCOUNT, 'group_id': 'wechat:' + target,

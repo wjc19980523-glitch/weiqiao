@@ -181,5 +181,14 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(compose['services']['caddy']['profiles'],['standalone-tls'])
             self.assertNotIn('ports',compose['services']['worker-1'])
 
+    def test_parallel_static_bundle_loads_never_429_under_h2_burst(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from cloud.portal import STATIC
+        routes = list(STATIC) + ['/?group=test', '/api/state', '/api/connect', '/api/messages']
+        with ThreadPoolExecutor(max_workers=len(routes)) as pool:
+            statuses = [f.result()[0] for f in [pool.submit(self.call, r, None, self.tokens[0]) for r in routes]]
+        self.assertEqual(statuses, [200] * len(routes))
+
+
 
 if __name__=='__main__':unittest.main()

@@ -142,9 +142,9 @@ class Service:
         aid, gid = string(d, 'account_id'), string(d, 'group_id')
         external, sender = string(d, 'external_id'), string(d, 'sender_id')
         kind = string(d, 'type', 20)
-        if kind not in ('text','image','voice','file'):
+        if kind not in ('text','image','voice','file','article','channel','video'):
             raise Invalid('不支持的入站类型')
-        if kind=='file' and not trusted_reference:raise Invalid('文件只支持已核验的真实微信入站')
+        if kind in ('file','article','channel','video') and not trusted_reference:raise Invalid('此类消息只支持已核验的真实微信入站')
         content = string(d, 'text', 8000, '')
         mention, own = boolean(d, 'mentioned'), boolean(d, 'is_self')
         origin = string(d, 'origin', 20, 'user')
@@ -171,6 +171,8 @@ class Service:
             if real and self.real_bridge and native_details:
                 self.real_bridge.context.documents.remember(c,mid,dict(d,is_self=own,origin=origin),native_details)
                 self.real_bridge.media.remember(c,mid,dict(d,is_self=own,origin=origin),native_details)
+                if hasattr(self.real_bridge, 'shares'):
+                    self.real_bridge.shares.remember(c,mid,dict(d,is_self=own,origin=origin),native_details)
             log(c, 'message.received', f'message={mid}; type={kind}; simulated={int(not real)}')
             s = self.db.settings(c)
             reason = 'no_matching_rule'

@@ -155,17 +155,23 @@ class Reminders:
 
     def _tick(self):
         current=time.time();p=self.profile();w=self.wx.profile()
-        with self.db.tx() as c:
-            self._sync_runs(c,current)
-            c.execute("UPDATE reminder_outbox SET state='expired',detail='超过发送期限，未补发' WHERE state='queued' AND expires<?",(current,))
-            for r in c.execute("SELECT * FROM reminders WHERE state IN ('pending','queued') AND due<?",(current-600,)).fetchall():
-                existing=c.execute("SELECT * FROM reminder_runs WHERE reminder_id=? AND planned=?",(r['id'],r['due'])).fetchone()
-                if existing:self._finish(c,existing,'expired','错过计划时间超过10分钟，本次未补发',current)
-                else:
-                    run_id=str(uuid.uuid5(uuid.NAMESPACE_URL,r['id']+':'+format(r['due'],'.6f')))
-                    c.execute('INSERT OR IGNORE INTO reminder_runs VALUES(?,?,?,?,?,?,?,?)',(run_id,r['id'],r['due'],None,'expired',None,now(),'错过计划时间超过10分钟，本次未补发'))
-                    self._finish(c,{'id':run_id,'reminder_id':r['id'],'planned':r['due']},'expired','错过计划时间超过10分钟，本次未补发',current)
-                c.execute('UPDATE reminders SET missed=missed+1 WHERE id=?',(r['id'],))
+        need_housekeep = bool(
+            self.db.rows("SELECT 1 FROM reminder_runs WHERE state IN ('queued','running') LIMIT 1")
+            or self.db.rows("SELECT 1 FROM reminder_outbox WHERE state='queued' AND expires<? LIMIT 1", (current,))
+            or self.db.rows("SELECT 1 FROM reminders WHERE state IN ('pending','queued') AND due<? LIMIT 1", (current-600,))
+        )
+        if need_housekeep:
+            with self.db.tx() as c:
+                self._sync_runs(c,current)
+                c.execute("UPDATE reminder_outbox SET state='expired',detail='超过发送期限，未补发' WHERE state='queued' AND expires<?",(current,))
+                for r in c.execute("SELECT * FROM reminders WHERE state IN ('pending','queued') AND due<?",(current-600,)).fetchall():
+                    existing=c.execute("SELECT * FROM reminder_runs WHERE reminder_id=? AND planned=?",(r['id'],r['due'])).fetchone()
+                    if existing:self._finish(c,existing,'expired','错过计划时间超过10分钟，本次未补发',current)
+                    else:
+                        run_id=str(uuid.uuid5(uuid.NAMESPACE_URL,r['id']+':'+format(r['due'],'.6f')))
+                        c.execute('INSERT OR IGNORE INTO reminder_runs VALUES(?,?,?,?,?,?,?,?)',(run_id,r['id'],r['due'],None,'expired',None,now(),'错过计划时间超过10分钟，本次未补发'))
+                        self._finish(c,{'id':run_id,'reminder_id':r['id'],'planned':r['due']},'expired','错过计划时间超过10分钟，本次未补发',current)
+                    c.execute('UPDATE reminders SET missed=missed+1 WHERE id=?',(r['id'],))
         if not p['enabled']:p=dict(p,wxid=w['wxid'],group_id=w['target'])
         if p['wxid']!=w['wxid'] or p['group_id']!=w['target']:
             with self.db.tx() as c:

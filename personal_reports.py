@@ -12,7 +12,7 @@ from db import now,log
 from integrations import Invalid
 from service import boolean,string
 from schedule_parser import TZ
-from report_image import render_image,report_content
+from report_image import collect_avatars,render_image,report_content
 
 KIND='report_private_daily'
 DEFAULT={'enabled':False,'recipient':None,'groups':[],'daily_time':'09:00','wxid':'','revision':'','enabled_since':0}
@@ -103,8 +103,10 @@ class PersonalReports:
             meta=json.loads(job['context'])['coverage'];content=report_content(job['response'],'report_daily')
             coverage=f'本群已存文字：摘要纳入 {meta["included_count"]}/{meta["source_count"]} 条。'
             if meta.get('partial'):coverage+='内容范围不完整。'
-            info=render_image(self.b.data_dir,job['id'],content,meta.get('statistics'),row['period'],coverage,
-                kind='report_daily',group_name=row['group_name'])
+            stats=meta.get('statistics')
+            avatars,bot_name,bot_avatar=collect_avatars(self.b,row['group_id'],content,stats)
+            info=render_image(self.b.data_dir,job['id'],content,stats,row['period'],coverage,
+                kind='report_daily',group_name=row['group_name'],avatars=avatars,bot_name=bot_name,bot_avatar=bot_avatar)
             with self.db.tx() as c:
                 c.execute('UPDATE personal_report_runs SET image=? WHERE id=?',(json.dumps(info),row['id']))
                 self._state(c,row['id'],'image_ready','日报图片已生成，等待私发给所选联系人')

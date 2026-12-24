@@ -1,6 +1,8 @@
 """Local SQLite store. All business mutations use BEGIN IMMEDIATE."""
 import json
+import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -28,6 +30,7 @@ class Store:
     def __init__(self, path, *, demo=False):
         self.path = str(path)
         self.demo = demo
+        self._local = threading.local()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as c:
             c.executescript('''
@@ -107,6 +110,18 @@ class Store:
             c.close()
 
     def rows(self, sql, args=()):
+        if os.name != 'nt':
+            c = getattr(self._local, 'reader', None)
+            if c is None:
+                c = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+                c.row_factory = sqlite3.Row
+                c.execute('PRAGMA query_only=ON')
+                self._local.reader = c
+            cur = c.execute(sql, args)
+            try:
+                return [dict(x) for x in cur.fetchall()]
+            finally:
+                cur.close()
         with self.connect() as c:
             return [dict(x) for x in c.execute(sql, args)]
 

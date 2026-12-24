@@ -96,7 +96,7 @@ class WorkerHandler(Handler):
             if not self.path.startswith('/') or self.path.startswith('//'):
                 raise Error(400, '地址无效')
             headers = {'X-Cloud-Key': keys[0], 'X-CSRF-Token': keys[0]}
-            for name in ('Content-Type', 'Authorization', 'X-Media-Kind'):
+            for name in ('Content-Type', 'Authorization', 'X-Media-Kind', 'Idempotency-Key'):
                 if self.headers.get(name):
                     headers[name] = self.headers[name]
             payload = self.body(MAX_BODY) if write else None
@@ -112,7 +112,7 @@ def main():
     os.umask(0o077)
     config = json.loads(Path(os.environ['WQ_WORKER_CONFIG']).read_text())
     runtime = Runtime(config)
-    server = Server(('0.0.0.0', 8080), WorkerHandler, limit=12)
+    server = Server(('0.0.0.0', 8080), WorkerHandler, limit=16)
     server.runtime = runtime
     threading.Thread(target=runtime.watch, daemon=True).start()
 

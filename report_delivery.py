@@ -9,7 +9,7 @@ from db import now, log
 from integrations import Invalid
 from service import boolean, string
 from wechat import ACCOUNT
-from report_image import render_image, report_content
+from report_image import collect_avatars, render_image, report_content
 
 
 class ReportImages:
@@ -50,9 +50,11 @@ class ReportImages:
                 stats={'messages':sum(counts.values()),'members':len(counts),
                        'leaderboard':[{'label':k,'count':v} for k,v in counts.most_common(10)]}
                 coverage+=' 旧任务统计仅限本次纳入摘要的文字。'
+            avatars,bot_name,bot_avatar=({} , '', None) if synthetic else collect_avatars(self.b,job['group_id'],content,stats)
             info=render_image(self.b.data_dir,job['id'],content,stats,
                               r['period'] if synthetic or daily else r['period']+' 起的一周',coverage,
-                              synthetic=synthetic,kind=job['kind'],group_name=self.b.wechat.profile()['expected_group'])
+                              synthetic=synthetic,kind=job['kind'],group_name=self.b.wechat.profile()['expected_group'],
+                              avatars=avatars,bot_name=bot_name,bot_avatar=bot_avatar)
         except Exception:
             with self.db.tx() as c:
                 c.execute("UPDATE real_bot_jobs SET state='failed',detail='报告长图生成失败，未上传或发送；正文保留，不退回文字发送' WHERE id=?",(job['id'],))

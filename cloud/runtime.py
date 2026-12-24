@@ -87,9 +87,61 @@ def main():
             c.execute("UPDATE connection_profile SET name='Grok Bot' WHERE id=1")
     # Starting the daemon reuses this tenant's own profile, never requests a QR
     # code or switches accounts. Container restart must not need a browser click.
-    from native_runtime import lifecycle
+    import shutil
+    import subprocess
+    from native_runtime import EXE, PORT, lifecycle
+
+    wx_proc = {'p': None}
+    wx_lock = threading.Lock()
+
+    def _clean_stale_admissions():
+        accounts_dir = data / 'agent-wechat' / 'accounts'
+        if not accounts_dir.is_dir():
+            return
+        for stale in accounts_dir.glob('*/agent/.sqlite-admission-*'):
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+
+    def _start_managed_wx():
+        with wx_lock:
+            token_file = data / 'agent-wechat' / 'api-token'
+            if not token_file.is_file() or not EXE.is_file():
+                lifecycle('start', data)
+                return
+            proc = wx_proc['p']
+            if proc is not None and proc.poll() is None:
+                return
+            _clean_stale_admissions()
+            config = data / 'agent-wechat-server.toml'
+            if not config.exists():
+                config.write_text('schemaVersion = 1\n', encoding='utf-8')
+            daemon_dir = data / 'agent-wechat' / 'daemon'
+            daemon_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                str(EXE), 'serve',
+                '--data-dir', str(data / 'agent-wechat'),
+                '--listen', f'127.0.0.1:{PORT}',
+                '--token-file', str(token_file),
+                '--server-config', str(config),
+            ]
+            env = {k: v for k, v in os.environ.items() if not k.startswith('AGENT_WECHAT_')}
+            env['XDG_CONFIG_HOME'] = str(data / 'agent-wechat-config')
+            env['XDG_DATA_HOME'] = str(data / 'agent-wechat-xdg')
+            log_fh = (daemon_dir / 'daemon.log').open('ab')
+            try:
+                wx_proc['p'] = subprocess.Popen(
+                    cmd,
+                    cwd=EXE.parent.parent.parent,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                )
+            finally:
+                log_fh.close()
+
     try:
-        lifecycle('start', data)
+        _start_managed_wx()
     except Exception:
         print('WeChat runtime unavailable; connection page will report its state.', flush=True)
     server = app.ConsoleServer(18765, data)
@@ -97,12 +149,17 @@ def main():
     server.setup.path.write_text(json.dumps(dict(fixed_callback=origin+'/api/connection/result')))
 
     def native_watch():
-        while not server.halt.wait(30):
+        while not server.halt.wait(10):
             try:
                 server.wechat.adapter.health()
+                if server.wechat.profile().get('state') != 'online':
+                    server.wechat.check()
             except Exception:
+                proc = wx_proc['p']
+                if proc is not None and proc.poll() is None:
+                    continue
                 try:
-                    server.wechat.start_service()
+                    _start_managed_wx()
                 except Exception:
                     pass  # Existing snapshot shows disconnected; no login attempt.
     threading.Thread(target=native_watch, daemon=True).start()
@@ -120,6 +177,13 @@ def main():
         server.serve_forever(poll_interval=.2)
     finally:
         server.halt.set()
+        proc = wx_proc['p']
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         server.server_close()
 
 

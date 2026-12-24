@@ -14,10 +14,15 @@ from cloud.http_common import Error, Handler, Server, MAX_BODY, request
 
 ROOT = Path(__file__).resolve().parent
 COOKIE = '__Host-weiqiao'
-CALLBACK = re.compile(r'/api/(?:connection/result|bridge/(?:result|tools/[0-9a-f-]{36}|media/[0-9a-f-]{36}/[0-3]|output/[0-9a-f-]{36}/[0-3]))')
+CALLBACK = re.compile(r'/api/(?:connection/result|relay/publish|bridge/(?:result|tools/[0-9a-f-]{36}|media/[0-9a-f-]{36}/[0-3]|output/[0-9a-f-]{36}/[0-3]))')
 TOKEN = re.compile(r'(?i:Bearer) +([0-9a-f]{32})_([A-Za-z0-9_-]{43})')
-STATIC = {'/', '/app.js', '/connections.js', '/wechat.js', '/style.css', '/workspace.js', '/workspace.css',
-          '/media.js', '/groups.js', '/core.js', '/setup.js', '/personal.js', '/memory.js'}
+STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
+          '/connections.js': ('connections.js', 'text/javascript'), '/wechat.js': ('wechat.js', 'text/javascript'),
+          '/style.css': ('style.css', 'text/css'), '/workspace.js': ('workspace.js', 'text/javascript'),
+          '/workspace.css': ('workspace.css', 'text/css'), '/media.js': ('media.js', 'text/javascript'),
+          '/groups.js': ('groups.js', 'text/javascript'), '/core.js': ('core.js', 'text/javascript'),
+          '/setup.js': ('setup.js', 'text/javascript'), '/personal.js': ('personal.js', 'text/javascript'),
+          '/memory.js': ('memory.js', 'text/javascript')}
 
 
 class Portal:
@@ -37,8 +42,8 @@ class Portal:
         self.accounts = Accounts(path, list(self.workers))
         self.status = {}
         self.locks = {t: threading.Lock() for t in self.workers}
-        self.proxy_slots = {t: threading.BoundedSemaphore(4) for t in self.workers}
-        self.body_slots = threading.BoundedSemaphore(4)
+        self.proxy_slots = {t: threading.BoundedSemaphore(8) for t in self.workers}
+        self.body_slots = threading.BoundedSemaphore(8)
         self.halt = threading.Event()
 
     def control(self, tenant):
@@ -70,7 +75,7 @@ class Portal:
     def forward(self, tenant, method, path, payload, headers):
         if not self.accounts.active(tenant):
             raise Error(403, '账号未启用或需要先修改密码')
-        if not self.proxy_slots[tenant].acquire(False):
+        if not self.proxy_slots[tenant].acquire(timeout=8):
             raise Error(429, '当前账号请求过多，请稍后重试')
         try:
             worker = self.workers[tenant]
@@ -127,7 +132,7 @@ class PortalHandler(Handler):
         # Acquire before reading media bodies, not after buffering them. Keep
         # total in-flight buffers bounded under the portal's memory limit.
         portal = self.server.portal
-        if not portal.body_slots.acquire(False):
+        if not portal.body_slots.acquire(timeout=8):
             raise Error(429, '平台正在处理附件，请稍后重试')
         try:
             payload = self.body(limit) if write else None
@@ -160,7 +165,7 @@ class PortalHandler(Handler):
                 if write and '/bridge/media/' in path:
                     raise Error(405, '请求方法无效')
                 limit = MAX_BODY if '/bridge/output/' in path else 524288 if path=='/api/bridge/result' else 65536
-                headers = {name:self.headers[name] for name in ('Content-Type','Authorization','X-Media-Kind') if self.headers.get(name)}
+                headers = {name:self.headers[name] for name in ('Content-Type','Authorization','X-Media-Kind','Idempotency-Key') if self.headers.get(name)}
                 return self.proxy_response(match[1], write, headers, limit)
             # Never accept externally supplied routing/authentication hints.
             if self.headers.get('Origin') not in (None, portal.origin) or self.headers.get('Sec-Fetch-Site') == 'cross-site':
@@ -232,9 +237,14 @@ class PortalHandler(Handler):
                 raise Error(403, '管理账号仅用于开户，请创建独立的使用账号连接微信')
             if path not in STATIC and not path.startswith('/api/'):
                 raise Error(404, '接口不存在')
+            if not write and path in STATIC:
+                if not portal.accounts.active(user['slot']):
+                    raise Error(403, '账号未启用或需要先修改密码')
+                file, mime = STATIC[path]
+                return self.reply(200, (ROOT.parent/'static'/file).read_bytes(), mime+'; charset=utf-8')
             # Public callbacks must take the token route above, never a browser
             # session route with an attacker-chosen workspace or tenant header.
-            if any(path.startswith(p) for p in ('/api/bridge/tools/', '/api/bridge/output/', '/api/bridge/media/', '/api/bridge/media-authorize/')):
+            if any(path.startswith(p) for p in ('/api/relay/publish', '/api/bridge/tools/', '/api/bridge/output/', '/api/bridge/media/', '/api/bridge/media-authorize/')):
                 raise Error(404, '接口不存在')
             headers = {name:self.headers[name] for name in ('Content-Type','X-Media-Kind') if self.headers.get(name)}
             self.proxy_response(user['slot'], write, headers, MAX_BODY)
@@ -250,7 +260,7 @@ def main():
     os.umask(0o077)
     config = json.loads(Path(os.environ['WQ_PORTAL_CONFIG']).read_text())
     portal = Portal(config, '/data/accounts.sqlite3')
-    server = Server(('0.0.0.0', 8080), PortalHandler)
+    server = Server(('0.0.0.0', 8080), PortalHandler, limit=64)
     server.portal = portal
     threading.Thread(target=portal.maintain, daemon=True).start()
 

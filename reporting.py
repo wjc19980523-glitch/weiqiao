@@ -119,9 +119,19 @@ class RealReports:
             target=due.date()-timedelta(days=due.weekday()+7)
         return due,target.isoformat()
 
+    def _member_directory(self, group_id):
+        adapter = getattr(self.bridge.wechat, 'adapter', None)
+        if not adapter or not callable(getattr(adapter, 'group_members', None)):
+            return {}
+        try:
+            return {m['id']: m['mention_name'] for m in adapter.group_members(group_id) if m.get('id') and m.get('mention_name')}
+        except Exception:
+            return {}
+
     def build(self,c,kind,p,day):
         start,end=self.window(kind,p,day)
         floor=max(start.timestamp(),p['enabled_since'])
+        member_names=self._member_directory(p['group_id'])
         metadata={'kind':kind,'period':start.date().isoformat(),'timezone':p['timezone'],
                   'starts_at':start.astimezone(timezone.utc).isoformat(),'ends_at':end.astimezone(timezone.utc).isoformat(),
                   'source_count':0,'included_count':0,'omitted_count':0,'missing_days':[],
@@ -139,7 +149,7 @@ class RealReports:
                 text=r['text'][:min(500,budget)];budget-=len(text);chosen.append((r,text))
             aliases={};items=[]
             for r,text in chosen[::-1]:
-                member=aliases.setdefault(r['sender_id'],'成员'+str(len(aliases)+1))
+                member=member_names.get(r['sender_id']) or aliases.setdefault(r['sender_id'],'成员'+str(len(aliases)+1))
                 items.append({'member':member,'time':r['timestamp'],'text':text})
             metadata['included_count']=len(items)
             metadata['omitted_count']=metadata['source_count']-len(items)
@@ -162,11 +172,22 @@ class RealReports:
                 AND julianday(timestamp)<julianday(?) GROUP BY sender_id ORDER BY n DESC,sender_id''',
                 (ACCOUNT,'wechat:'+p['group_id'],p['wxid'],p.get('cursor',0),
                  datetime.fromtimestamp(floor,timezone.utc).isoformat(),metadata['ends_at'])).fetchall()
+        leaderboard=[]
+        name_to_id={name:uid for uid,name in member_names.items()}
+        for n,r in enumerate(counts[:10]):
+            sid=r['sender_id']
+            label=member_names.get(sid) or ('成员 '+str(n+1))
+            entry={'label':label,'count':r['n']}
+            if sid in member_names:
+                entry['id']=sid
+                name_to_id[label]=sid
+            leaderboard.append(entry)
         metadata['statistics']={'messages':sum(r['n'] for r in counts),'members':len(counts),
-                'leaderboard':[{'label':'成员 '+str(n+1),'count':r['n']} for n,r in enumerate(counts[:10])]}
-        payload['output_format']={'title':'80字以内标题','summary':'400字以内摘要',
-                'topics':[{'title':'50字以内','summary':'250字以内'}], 'actions':['140字以内待办'],'questions':['140字以内未决问题']}
-        payload['output_constraints']='日报和周报均用于生成图片。仅返回上述 JSON，topics 1–6 个，actions/questions 各 0–4 条，全部正文合计不超过 2200 字；不要自行填写统计或头像。'
+                'leaderboard':leaderboard,'member_map':name_to_id}
+        payload['output_format']={'title':'80字以内标题','summary':'400字以内导语摘要',
+                'topics':[{'title':'50字以内话题标题','summary':'250字以内话题精华','participants':['参与该话题的群友昵称，最多6位']}],
+                'actions':['140字以内待办或关键结论'],'questions':['140字以内未决问题']}
+        payload['output_constraints']='日报和周报均用于生成群聊精华长图。仅返回上述 JSON，topics 1–7 个，每个 topic 的 participants 填写参与该话题的真实群成员昵称（可留空数组），actions/questions 各 0–4 条，全部正文合计不超过 2200 字；不要自行填写统计或头像。'
         payload['coverage']=metadata
         return metadata,json.dumps(payload,ensure_ascii=False)
 

@@ -78,6 +78,12 @@ class RealBotBridge:
         self.tools=GrokTools(self)
         from grok_input import GrokInput
         self.inputs=GrokInput(self)
+        from group_welcome import GroupWelcome
+        self.welcome=GroupWelcome(self)
+        from external_relay import ExternalRelay
+        self.relay=ExternalRelay(self)
+        from share_review import ShareReview
+        self.shares=ShareReview(self)
 
     def profile(self, c=None):
         if c:
@@ -97,6 +103,9 @@ class RealBotBridge:
                 'tool_activity':self.tools.snapshot(),
                 'input_delivery':self.inputs.snapshot(),
                 'media':self.media.snapshot(),
+                'welcome':self.welcome.snapshot(),
+                'relay':self.relay.snapshot(),
+                'shares':self.shares.snapshot(),
                 'timings':timing_history(self.db),
                 'capability_tests':self.db.rows('SELECT t.id,t.question,j.state,j.response,j.detail,t.created_at FROM chat_capability_tests t JOIN real_bot_jobs j ON t.id=j.id ORDER BY t.created_at DESC,t.rowid DESC LIMIT 5'),
                 'history':self.db.rows('SELECT id,state,detail,created_at,kind FROM real_bot_jobs ORDER BY created_epoch DESC LIMIT 30')}
@@ -152,6 +161,7 @@ class RealBotBridge:
                 if mode=='off':
                     self.feedback.pause(c)
                     self.reports.pause(c)
+                    self.shares.pause(c)
                 if mode != 'off':
                     gid='wechat:'+p['target']
                     c.execute('UPDATE groups SET allow_reply=1 WHERE id=?',(gid,))
@@ -207,6 +217,7 @@ class RealBotBridge:
         if job['kind']=='report_private_daily':return self.personal.valid(job)
         if not self.reminders.valid_job(job):return False
         if job['kind']=='feedback':return self.feedback.valid(job)
+        if job['kind']=='share_review':return self.shares.valid(job)
         if job['kind'] in ('report_daily','report_weekly'):return self.reports.valid(job)
         p=self.profile(); w=self.wechat.profile()
         return (p['mode']!='off' and p['revision']==job['revision']
@@ -243,6 +254,11 @@ class RealBotBridge:
                 for secret in (token,bot_token(self.data_dir)):
                     if secret:decision['text']=decision['text'].replace(secret,'[已隐藏密钥]')
                 body=json.dumps(decision,ensure_ascii=False,sort_keys=True)
+            elif row['kind']=='share_review':
+                decision=self.shares.parse_result(body)
+                for secret in (token,bot_token(self.data_dir)):
+                    if secret:decision['text']=decision['text'].replace(secret,'[已隐藏密钥]')
+                body=json.dumps(decision,ensure_ascii=False,sort_keys=True)
             if row['response'] is not None:
                 if row['response']!=body: raise Invalid('同一任务的结果内容冲突')
                 return {'duplicate':True}
@@ -251,6 +267,9 @@ class RealBotBridge:
             state='skipped' if decision and decision['decision']=='skip' else 'received'
             detail='Bot 判断无需补充，保持沉默' if state=='skipped' else '已收到 Bot 回复；等待目标和发送权限核验'
             c.execute('UPDATE real_bot_jobs SET state=?,response=?,detail=? WHERE id=?',(state,body,detail,identity))
+            if row['kind']=='share_review' and state=='skipped':
+                reason = decision.get('reason') if decision else ''
+                self.shares.sync_job(c, identity, 'skipped', ('已自动跳过：'+reason) if reason else '与AI/科技主题无关，已自动跳过')
             log(c,'bridge.result_received','job='+identity)
         return {'duplicate':False}
 
@@ -259,14 +278,18 @@ class RealBotBridge:
             self.core_features.reconcile()
         # Locks serialize enable/disable/config changes with submission and sends.
         with self.lock, self.connections.lock, self.wechat.lock:
-            with self.db.tx() as c:
-                c.execute("UPDATE real_bot_jobs SET state='expired',detail='任务超时，未自动重试或发送' WHERE state IN ('queued','waiting','uncertain','received') AND deadline<? AND id NOT IN (SELECT id FROM wechat_image_drafts) AND NOT (state='uncertain' AND id IN (SELECT job_id FROM media_outbox))",(time.time(),))
+            now_ts = time.time()
+            if self.db.rows("SELECT 1 FROM real_bot_jobs WHERE state IN ('queued','waiting','uncertain','received') AND deadline<? AND id NOT IN (SELECT id FROM wechat_image_drafts) AND NOT (state='uncertain' AND id IN (SELECT job_id FROM media_outbox)) LIMIT 1", (now_ts,)):
+                with self.db.tx() as c:
+                    c.execute("UPDATE real_bot_jobs SET state='expired',detail='任务超时，未自动重试或发送' WHERE state IN ('queued','waiting','uncertain','received') AND deadline<? AND id NOT IN (SELECT id FROM wechat_image_drafts) AND NOT (state='uncertain' AND id IN (SELECT job_id FROM media_outbox))",(now_ts,))
             self.images.tick()
             self.media.delivery.tick()
             self.feedback.admit()
             self.reports.admit()
             self.personal.tick()
             self.personal.admit()
+            self.welcome.tick()
+            self.shares.tick()
             rows=self.db.rows("""SELECT * FROM real_bot_jobs
                 WHERE state='received' OR (state='queued' AND next_prepare<=?)
                 ORDER BY CASE state WHEN 'received' THEN 0 ELSE 1 END,
@@ -338,14 +361,14 @@ class RealBotBridge:
             source['text']=json.dumps(payload,ensure_ascii=False)
         callback=urlsplit(self.connections.profile()['callback_url'])
         callback=urlunsplit((callback.scheme,callback.netloc,'/api/bridge/result','',''))
-        request={'schema_version':'1','kind':'report_daily' if job['kind']=='report_private_daily' else 'chat' if job['kind'] in ('schedule_reply',PRIVATE_TODOS) else job['kind'],'correlation_id':job['id'],'idempotency_key':job['id'],
+        request={'schema_version':'1','kind':'report_daily' if job['kind']=='report_private_daily' else 'chat' if job['kind'] in ('schedule_reply',PRIVATE_TODOS,'share_review') else job['kind'],'correlation_id':job['id'],'idempotency_key':job['id'],
                  'account_id':job['wxid'],'group_id':job['group_id'],
                  'text':source['text'],'callback_url':callback,'callback_token':token,
-                 'result_contract':result_contract(token,MAX_REPLY if job['kind']=='chat' else 8000 if job['kind'] in ('report_daily','report_weekly','report_private_daily',PRIVATE_TODOS) else 2000)}
+                 'result_contract':result_contract(token,MAX_REPLY if job['kind']=='chat' else 8000 if job['kind'] in ('report_daily','report_weekly','report_private_daily',PRIVATE_TODOS) else 4000 if job['kind']=='share_review' else 2000)}
         scheduled=self.db.rows('SELECT x.planned,r.code FROM reminder_runs x JOIN reminders r ON r.id=x.reminder_id WHERE x.job_id=?',(job['id'],))
         if scheduled:
             request['scheduled_execution']={**scheduled[0],'instructions':'The saved task is due now. Execute text/question now, then return the result once. The local platform handles future occurrences; do not create or wait on another timer.'}
-        if job['kind']=='chat':request.update(self.media.contract(job,callback))
+        if job['kind'] in ('chat','share_review'):request.update(self.media.contract(job,callback))
         if request.get('media_contract'):
             request['media_contract']['authorization']='Bearer '+token
             request['media_contract']['headers']['Authorization']='Bearer '+token
@@ -406,7 +429,9 @@ class RealBotBridge:
         if job['kind'] in ('report_daily','report_weekly'):
             self.images.prepare(job)
             return
-        reply=self.feedback.parse_result(job['response'])['text'] if job['kind']=='feedback' else job['response']
+        reply=(self.feedback.parse_result(job['response'])['text'] if job['kind']=='feedback'
+               else self.shares.parse_result(job['response'])['text'] if job['kind']=='share_review'
+               else job['response'])
         if job['kind']=='chat':
             self.chat_delivery.deliver(job,reply)
             self.media.delivery.after_text(job)
@@ -416,6 +441,8 @@ class RealBotBridge:
                       (job['id'],job['wxid'],job['group_id'],reply,'draft','','来自已有 Grok Bot 的真实回复，尚未发送',now(),now()))
             c.execute('UPDATE real_bot_jobs SET state=?,detail=? WHERE id=?',
                       ('draft' if job['mode']=='draft' else 'delivering','Bot 结果已生成微信草稿',job['id']))
+            if job['kind']=='share_review' and job['mode']=='draft':
+                self.shares.sync_job(c, job['id'], 'draft', '点评已生成草稿，等待确认发送')
         if job['mode']=='draft': return
         # The stored, explicitly confirmed auto mode grants only this selected
         # group's @ replies. Existing draft sender still checks identity/TTL/dedup.
@@ -425,6 +452,8 @@ class RealBotBridge:
         except Exception:
             state='uncertain'
         with self.db.tx() as c:
-            c.execute('UPDATE real_bot_jobs SET state=?,detail=? WHERE id=?',
-                      (state,'已取得微信发送成功回执' if state=='sent' else '发送结果未确认；不会自动重发',job['id']))
+            detail='已取得微信发送成功回执' if state=='sent' else '发送结果未确认；不会自动重发'
+            c.execute('UPDATE real_bot_jobs SET state=?,detail=? WHERE id=?',(state,detail,job['id']))
+            if job['kind']=='share_review':
+                self.shares.sync_job(c, job['id'], state, '已自动完成摘要并发送到群' if state=='sent' else detail)
             log(c,'bridge.delivery','job='+job['id']+'; state='+state)

@@ -168,21 +168,24 @@ class ChatMedia:
             # Store intent first. Recovery can observe the asset, never blindly POST again.
             self.update(mid,state='downloading',job_id='pending',asset_id=best['id'],detail='等待微信媒体下载')
             job=self.b.wechat.adapter.download_media(row['native_id'],best);self.update(mid,job_id=job['id'])
-    def attach_input(self,job_id,blob,notice):
-        with self.db.tx() as c:c.execute('INSERT OR IGNORE INTO chat_media_inputs VALUES(?,?,?,?)',(job_id,0,json.dumps(blob),notice))
+    def attach_input(self,job_id,blob,notice,slot=0):
+        with self.db.tx() as c:c.execute('INSERT OR REPLACE INTO chat_media_inputs VALUES(?,?,?,?)',(job_id,int(slot),json.dumps(blob),notice))
     def enabled_for(self,job):
+        if job['kind']=='share_review':
+            return bool(self.db.rows('SELECT 1 FROM chat_media_inputs WHERE job_id=? LIMIT 1',(job['id'],)))
         if self.db.rows('SELECT 1 FROM chat_media_tests WHERE job_id=?',(job['id'],)):return True
         p=self.profile();ctx=json.loads(job['context'] or '{}')
         return p['enabled'] and p['wxid']==job['wxid'] and p['group_id']==job['group_id'] and ctx.get('media_revision')==p['revision']
-    def authorize(self,identity,authorization):
+    def authorize(self,identity,authorization,*,allow_output=True):
         if not re.fullmatch('[0-9a-f-]{36}',identity):raise PermissionError('媒体任务鉴权失败')
         rows=self.db.rows('SELECT * FROM real_bot_jobs WHERE id=?',(identity,));token=bearer_token(authorization)
         if not rows or not token or not rows[0]['callback_hash'] or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(),rows[0]['callback_hash']):raise PermissionError('媒体任务鉴权失败')
         job=rows[0]
-        if job['kind']!='chat' or job['state'] not in ('submitting','waiting','uncertain') or job['deadline']<time.time() or not self.b._valid(job) or not self.enabled_for(job):raise PermissionError('媒体任务已结束或授权已变化')
+        allowed_kinds=('chat',) if allow_output else ('chat','share_review')
+        if job['kind'] not in allowed_kinds or job['state'] not in ('submitting','waiting','uncertain') or job['deadline']<time.time() or not self.b._valid(job) or not self.enabled_for(job):raise PermissionError('媒体任务已结束或授权已变化')
         return job
     def input_content(self,identity,slot,authorization):
-        self.authorize(identity,authorization);rows=self.db.rows('SELECT blob FROM chat_media_inputs WHERE job_id=? AND slot=?',(identity,slot))
+        self.authorize(identity,authorization,allow_output=False);rows=self.db.rows('SELECT blob FROM chat_media_inputs WHERE job_id=? AND slot=?',(identity,slot))
         if not rows:raise Invalid('本任务没有该附件')
         info=json.loads(rows[0]['blob']);return self.bytes.read(info),info['mime']
     def receive_output(self,identity,slot,data,mime,kind,authorization):
@@ -205,6 +208,8 @@ class ChatMedia:
         for row in self.db.rows('SELECT * FROM chat_media_inputs WHERE job_id=? ORDER BY slot',(job['id'],)):
             info=json.loads(row['blob']);inputs.append({'slot':row['slot'],'kind':info['kind'],'mime':info['mime'],'size':info['size'],'notice':row['notice'],
                 'url':base+'/api/bridge/media/'+job['id']+'/'+str(row['slot'])})
+        if job['kind']=='share_review':
+            return {'attachments':inputs} if inputs else {}
         return {'attachments':inputs,'media_contract':{'instructions':MEDIA_GUIDANCE,'authorization':'Bearer callback_token',
           'upload_urls':[base+'/api/bridge/output/'+job['id']+'/'+str(i) for i in range(4)],
           'method':'POST','body':'raw file bytes','headers':{'Content-Type':'actual MIME: image/png, image/jpeg, audio/wav or audio/mpeg','X-Media-Kind':'image or voice'},

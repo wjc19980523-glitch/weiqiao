@@ -183,5 +183,21 @@ class NativeConnectionTests(unittest.TestCase):
         self.assertTrue(restarted.send_draft({'id':draft,'confirmed':True})['duplicate'])
         self.assertEqual(len(self.fake.sent),2)
 
+    def test_sync_groups_updates_renamed_bound_group_without_unbinding(self):
+        self.connect()
+        with patch.object(self.fake, 'groups', return_value=[
+            {'id': '100@chatroom', 'name': 'AI机器人改名测试群'},
+            {'id': '200@chatroom', 'name': '其他群'},
+        ]):
+            self.wx.sync_groups()
+        prof = self.wx.profile()
+        self.assertEqual(prof['target'], '100@chatroom')
+        self.assertTrue(prof['receive_enabled'])
+        self.assertEqual(prof['expected_group'], 'AI机器人改名测试群')
+        self.assertEqual(
+            self.db.rows("SELECT name FROM groups WHERE id='wechat:100@chatroom'")[0]['name'],
+            'AI机器人改名测试群',
+        )
+
 
 if __name__=='__main__': unittest.main()

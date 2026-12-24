@@ -174,5 +174,39 @@ class RendererTests(unittest.TestCase):
         self.assertLessEqual(result['height'],8192);self.assertEqual(result['width'],1200)
         self.assertLess(result['size'],10*1024*1024)
 
+    def test_participants_contract_and_card_renderer_with_avatars(self):
+        from PIL import Image
+        import io
+        buf=io.BytesIO();Image.new('RGB',(96,96),'#3B82F6').save(buf,format='PNG');sample_avatar=buf.getvalue()
+        payload={
+            'title':'群聊精华',
+            'summary':'本周群内围绕模型部署、自动化流程与工具评测展开密集讨论，产出多项可落地结论。',
+            'topics':[
+                {'title':'海外工具订阅与多账号切换','summary':'群友交流了订阅风控和常用工具替代方案，总结出稳定可用的配置步骤。','participants':['阿杰','山止川行','陆远']},
+                {'title':'线下 Meetup 筹备与议题征集','summary':'确认了活动时间与场地方向，大家积极报名分享实战案例。','participants':['林澈','明月','阿杰']},
+                {'title':'本地部署与显存优化实测','summary':'对比了不同量化精度在日常对话与长图渲染中的速度与画质表现。','participants':['陆远']},
+            ],
+            'actions':['周三前汇总 Meetup 分享名单','整理一份常见报错排查清单置顶'],
+            'questions':['是否在下周增加一次线上语音答疑？'],
+        }
+        parsed=weekly_content(json.dumps(payload,ensure_ascii=False))
+        self.assertEqual(parsed['topics'][0]['participants'],['阿杰','山止川行','陆远'])
+        bad=dict(payload,topics=[{'title':'a','summary':'b','participants':['x']*9}])
+        with self.assertRaises(Invalid):weekly_content(json.dumps(bad,ensure_ascii=False))
+        directory=Path(__file__).resolve().parents[1]/'.test-artifacts'/'report-render-test'
+        stats={'messages':98,'members':15,'leaderboard':[
+            {'id':'wxid_1','label':'阿杰','count':14},
+            {'id':'wxid_2','label':'山止川行','count':12},
+            {'id':'wxid_3','label':'陆远','count':8},
+            {'id':'wxid_4','label':'林澈','count':6},
+        ]}
+        result=render_image(directory,str(uuid.uuid4()),parsed,stats,'2026-11-23 起的一周',
+                            '已完成日报 7/7；统计仅覆盖启用后已接收的成员文字。',
+                            group_name='湖州深度AI Talk Group',
+                            avatars={'wxid_1':sample_avatar,'阿杰':sample_avatar},
+                            bot_name='微桥 · Cheng',bot_avatar=sample_avatar)
+        self.assertEqual(result['width'],1200);self.assertLessEqual(result['height'],8192)
+        self.assertLess(result['size'],10*1024*1024)
+
 
 if __name__=='__main__':unittest.main()

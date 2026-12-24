@@ -19,6 +19,9 @@ function installWorkspaceViews(){
     return `<section class="welcome"><div><div class="eyebrow">你的日常，由 Cheng 搭把手</div><h2>聊得自然，记得准时。</h2><p>当前群：${esc(state.wechat.expected_group||'尚未选择')}<br>所有时间均按北京时间显示。</p></div><span class="sticker">HELLO,<br>CHENG!</span></section><div class="status-strip"><div><span class="status-dot ${state.wechat.connected?'online':''}"></span><strong>微信</strong> ${state.wechat.connected?'小号已连接':'未连接'}<button data-nav="accounts">查看</button></div><div><span class="status-dot ${state.connections.return_verified?'online':''}"></span><strong>Grok Bot</strong> ${state.connections.return_verified?'回传已验证':state.connections.trigger_verified?'等待回传':'待连接'}<button data-nav="settings">查看</button></div></div><div class="feature-grid">${feature('@ 自动回复',b.mode==='auto'?'已开启':b.mode==='draft'?'只生成草稿':'已关闭','群里 @ 小号，支持近期追问和按时间总结。','rules')}${feature('适时反馈',b.feedback?.mode==='auto'?'已开启':b.feedback?.mode==='draft'?'只生成草稿':'已关闭','讨论告一段落后，判断是否值得补充。','rules')}${feature('定时任务',r.config?.enabled?'已开启':'已关闭',`“30分钟后提醒我睡觉”<br>当前 ${r.pending||0} 个任务等待执行。`,'reminders')}${feature('日报 / 周报',c.mode==='auto'?'自动发送':c.mode==='draft'?'只生成草稿':'已关闭',`日报 ${esc(c.daily_time||'09:00')} · 图片周报 ${['周一','周二','周三','周四','周五','周六','周日'][(c.weekly_day||1)-1]} ${esc(c.weekly_time||'09:15')}`,'daily')}</div><div class="overview-foot"><span>已保存 ${state.counts.messages} 条消息 · 本机持久保存</span><button data-nav="messages">查看消息记录 →</button></div>`;
   };
   views.memory=renderContext;
+  views.welcome=renderWelcome;
+  views.relay=renderRelay;
+  views.shares=renderShares;
   views.media=typeof renderMedia==='function'?renderMedia:()=>panel('图片 / 语音','后台正在更新，请稍后刷新。');
   descriptions.media="明确指定图片或语音交给 Cheng，预览并核对媒体发送结果。";
   views.rules=()=>renderFeedback();
@@ -93,4 +96,141 @@ function bindContext(){
   const form=$('#context-config');
   if(form)form.onsubmit=async e=>{e.preventDefault();try{await api('/api/context/config',{enabled:form.elements.enabled.checked,documents:form.elements.documents.checked,group_id:state.wechat.target,confirmed:true});await refresh();toast('上下文与文件范围已保存')}catch(e){$('#context-error').textContent=e.message}};
   bindContextActions();workspacePoll=setInterval(async()=>{if(page!=='memory')return;try{const x=await api('/api/context');if(page!=='memory')return;state.real_bridge.context=x;$('#context-files').innerHTML=contextFiles(x);$('#context-runs').innerHTML=contextRuns(x);bindContextActions()}catch(e){clearInterval(workspacePoll);if($('#context-error'))$('#context-error').textContent=e.message}},5000);
+}
+
+const welcomeStates={pending:'准备发送',sending:'发送中',sent:'已 @ 欢迎',uncertain:'回执未确认 · 未重发'};
+function welcomeRows(w){
+  return table(['时间（北京）','新成员','状态','发出的欢迎语'],(w.history||[]).map(x=>`<tr><td>${esc(timeCN(x.welcomed_at||x.first_seen*1000))}</td><td>${esc(x.mention_name||x.member_id)}</td><td class="wrap">${esc(welcomeStates[x.status]||x.status)}<br><small>${esc(x.detail)}</small></td><td class="wrap">${esc(x.message||'—')}</td></tr>`));
+}
+function renderWelcome(){
+  const w=state.real_bridge?.welcome;
+  if(!w)return panel('新人入群欢迎','后台更新后可在这里管理。');
+  const c=w.config;
+  return panel('欢迎开关与随机文案',`<p>当前群：<strong>${esc(state.wechat.expected_group||'尚未选择')}</strong> · ${w.baseline_ready?`已登记 ${w.member_count} 位群成员基线（不会误欢迎老成员）`:'等待微信同步群成员基线'}</p>`
+    +`<form id="welcome-config"><div class="stack"><label class="check"><input type="checkbox" name="enabled"${checked(c.enabled)}>启用新人入群自动 @ 欢迎</label>`
+    +`<label>欢迎文案（每行一条，共 1–20 条，有新人入群时随机挑选一条）<textarea name="templates" rows="8" required>${esc((c.templates||[]).join('\n'))}</textarea></label>`
+    +`<label class="check"><input type="checkbox" name="apply_all" checked>同时应用到所有已接入的微信群</label></div>`
+    +`<p class="tiny muted">系统会在消息开头自动加上真实的微信 @新人 强提醒，文案里无需自己输入 @。不消耗 Grok 额度，且连续两次会自动避开同一条文案。</p>`
+    +`<button class="primary">保存新人欢迎设置</button></form><div id="welcome-error" class="error" role="alert"></div>`)
+    +panel('最近欢迎记录',`<div id="welcome-history">${welcomeRows(w)}</div>`);
+}
+function bindWelcome(){
+  const form=$('#welcome-config');if(!form)return;
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const lines=form.elements.templates.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+    const btn=form.querySelector('button');btn.disabled=true;$('#welcome-error').textContent='';
+    try{
+      await api('/api/welcome/config',{enabled:form.elements.enabled.checked,templates:lines,group_id:state.wechat.target,apply_all:form.elements.apply_all.checked,confirmed:true});
+      toast(form.elements.apply_all.checked?'已保存并同步到所有已接入微信群':'本群新人欢迎设置已保存');
+      await refresh();
+    }catch(err){$('#welcome-error').textContent=err.message;btn.disabled=false}
+  };
+  workspacePoll=setInterval(async()=>{if(page!=='welcome')return;try{const w=await api('/api/welcome');if(page!=='welcome')return;state.real_bridge.welcome=w;$('#welcome-history').innerHTML=welcomeRows(w)}catch(e){clearInterval(workspacePoll);if($('#welcome-error'))$('#welcome-error').textContent=e.message}},5000);
+}
+
+const relayStates={sending:'发送中',sent:'已原样发群',uncertain:'回执未确认 · 未重发'};
+function relayRows(r){
+  return table(['时间（北京）','来源 Bot','状态','发出内容预览'],(r.history||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}</td><td>${esc(x.source||'外部 Bot')}</td><td class="wrap">${esc(relayStates[x.state]||x.state)}<br><small>${esc(x.detail)}</small></td><td class="wrap">${esc((x.text||'').slice(0,180))}${(x.text||'').length>180?'…':''}</td></tr>`));
+}
+function buildRelayPrompt(url,token,groupName){
+  return `完成本次调研并生成飞书云文档（设为获得链接可读）后，请将精简文字摘要与飞书文档链接通过 HTTP POST 发送到微桥，由 Cheng 原样转发到微信群「${groupName}」：
+
+- 请求方法：POST
+- 请求地址：${url}
+- 请求头：
+  - Content-Type: application/json
+  - Authorization: Bearer ${token}
+- 请求正文 JSON 示例：
+{
+  "source": "AI技术调研专家",
+  "title": "AI 每日速览｜YYYY-MM-DD",
+  "text": "3到5条精简要点（总字数控制在500字以内，适合手机阅读）",
+  "feishu_url": "https://你的飞书云文档链接"
+}
+
+要求：不要把 Authorization 密钥打印在聊天回复或文档中；发送成功收到 {"ok": true} 即可结束。`;
+}
+function renderRelay(){
+  const r=state.real_bridge?.relay;
+  if(!r)return panel('外部 Bot 投递','后台更新后可在这里管理。');
+  const c=r.config||{};
+  const fullUrl=location.origin+(r.endpoint||'/api/relay/publish');
+  const promptText=c.enabled&&c.token?buildRelayPrompt(fullUrl,c.token,c.group_name||state.wechat.expected_group||'本群'):'';
+  return panel('本群投递开关',`<p>当前群：<strong>${esc(state.wechat.expected_group||'尚未选择')}</strong> · ${badge(c.enabled?'已开启':'已关闭',c.enabled?'':'off')}</p>`
+    +`<form id="relay-config"><div class="stack"><label class="check"><input type="checkbox" name="enabled"${checked(c.enabled)}>允许其他 Bot 通过专属密钥向本群原样投递文字与飞书链接</label></div>`
+    +`<p class="tiny muted">开启后不消耗 Cheng 的 Grok 额度，收到投递后 1 秒内直接由 Cheng 微信发到本群；自动防重发，每小时最多 ${r.max_per_hour||30} 条。</p>`
+    +`<div class="actions"><button class="primary" type="submit">保存设置</button>${c.enabled?'<button type="button" id="relay-rotate">重置投递密钥</button>':''}</div></form><div id="relay-error" class="error" role="alert"></div>`)
+    +(c.enabled&&c.token?panel('对接给其他 Bot（如 AI 技术调研专家）',`<div class="stack">`
+      +`<label>投递接口地址（POST）<input id="relay-url" readonly value="${esc(fullUrl)}"></label>`
+      +`<label>本群专属认证头（Authorization）<input id="relay-auth" readonly value="Bearer ${esc(c.token)}"></label>`
+      +`<div class="actions"><button type="button" id="relay-copy-url">复制接口地址</button><button type="button" id="relay-copy-auth">复制认证头</button><button type="button" class="primary" id="relay-copy-prompt">一键复制完整配置指令</button></div>`
+      +`<label>直接粘贴到「AI技术调研专家」提示词 / Routine 末尾即可：<textarea id="relay-prompt" rows="12" readonly>${esc(promptText)}</textarea></label>`
+      +`</div>`):'')
+    +panel('最近投递记录',`<div id="relay-history">${relayRows(r)}</div>`);
+}
+function bindRelay(){
+  const form=$('#relay-config');if(!form)return;
+  const save=async(enabled,rotate=false)=>{
+    const btn=form.querySelector('button[type=submit]');if(btn)btn.disabled=true;$('#relay-error').textContent='';
+    try{
+      await api('/api/relay/config',{enabled,group_id:state.wechat.target,rotate,confirmed:true});
+      toast(rotate?'投递密钥已重置，旧密钥立即失效':'外部 Bot 投递设置已保存');
+      await refresh();
+    }catch(err){$('#relay-error').textContent=err.message;if(btn)btn.disabled=false}
+  };
+  form.onsubmit=e=>{e.preventDefault();save(form.elements.enabled.checked,false)};
+  const rot=$('#relay-rotate');if(rot)rot.onclick=()=>{if(confirm('重置后旧密钥会立即失效，需要把新密钥更新到你的其他 Bot。确定重置吗？'))save(true,true)};
+  const copyText=async(text,label)=>{try{await navigator.clipboard.writeText(text);toast(label+'已复制')}catch{toast('复制失败，请手动选中复制')}};
+  if($('#relay-copy-url'))$('#relay-copy-url').onclick=()=>copyText($('#relay-url').value,'接口地址');
+  if($('#relay-copy-auth'))$('#relay-copy-auth').onclick=()=>copyText($('#relay-auth').value,'认证头');
+  if($('#relay-copy-prompt'))$('#relay-copy-prompt').onclick=()=>copyText($('#relay-prompt').value,'完整配置指令');
+  workspacePoll=setInterval(async()=>{if(page!=='relay')return;try{const r=await api('/api/relay');if(page!=='relay')return;state.real_bridge.relay=r;$('#relay-history').innerHTML=relayRows(r)}catch(e){clearInterval(workspacePoll);if($('#relay-error'))$('#relay-error').textContent=e.message}},5000);
+}
+
+const shareStates={pending:'等待抓取',downloading:'下载视频中',preparing:'提取内容中',queued:'排队交给 Cheng',waiting:'Cheng 分析中',sent:'已点评并发送',draft:'草稿待确认',skipped:'智能跳过',failed:'处理失败',cancelled:'已取消',uncertain:'发送未确认',ignored:'未开启'};
+const shareKinds={article:'公众号 / 链接',channel:'视频号卡片',video:'MP4 短视频'};
+function shareRows(s){
+  return table(['时间（北京）','类型 / 内容','状态','点评预览'],(s.history||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}</td><td class="wrap"><strong>${esc(shareKinds[x.kind]||x.kind)}</strong><br>${esc(x.title||x.url||'—')}${x.source_name?`<br><small>${esc(x.source_name)}</small>`:''}</td><td class="wrap">${esc(shareStates[x.state]||x.state)}<br><small>${esc(x.detail)}</small></td><td class="wrap">${esc(x.reply_preview||'—')}</td></tr>`));
+}
+function renderShares(){
+  const s=state.real_bridge?.shares;
+  if(!s)return panel('文章与视频点评','后台更新后可在这里管理。');
+  const c=s.config||{};
+  return panel('自动摘要与 AI 点评设置',`<p>当前群：<strong>${esc(state.wechat.expected_group||'尚未选择')}</strong> · ${badge(c.mode==='auto'?'自动点评并发送':c.mode==='draft'?'仅生成草稿':'已关闭',c.mode==='off'?'off':'')}</p>`
+    +`<form id="shares-config"><div class="stack">`
+    +`<label>处理方式<select name="mode"><option value="auto"${c.mode==='auto'?' selected':''}>转发后自动分析并回复到群</option><option value="draft"${c.mode==='draft'?' selected':''}>仅生成草稿（确认后再发）</option><option value="off"${c.mode==='off'?' selected':''}>关闭</option></select></label>`
+    +`<div class="checks"><label><input type="checkbox" name="articles"${checked(c.articles)}>公众号文章 / 网页链接</label><label><input type="checkbox" name="channels"${checked(c.channels)}>微信视频号卡片（文案+封面）</label><label><input type="checkbox" name="videos"${checked(c.videos)}>群内 MP4 短视频（抽帧+音轨）</label></div>`
+    +`<label class="check"><input type="checkbox" name="ai_only"${checked(c.ai_only)}>智能筛选：仅对 AI / 科技 / 商业 / 效率相关内容点评，纯生活娱乐保持沉默</label>`
+    +`<div class="form-grid"><label>群内冷却时间（秒）<input name="cooldown_seconds" type="number" min="10" max="3600" value="${esc(c.cooldown_seconds||30)}"></label><label>每小时最多点评条数<input name="max_per_hour" type="number" min="1" max="30" value="${esc(c.max_per_hour||8)}"></label></div>`
+    +`<label>点评风格与要求<textarea name="requirements" rows="4" required>${esc(c.requirements||'')}</textarea></label>`
+    +`<label class="check"><input type="checkbox" name="apply_all">同时应用到所有已接入的微信群</label>`
+    +`</div><p class="tiny muted">公众号文章会自动抓取正文；视频号基于完整文案、封面图与联网背景分析；MP4 短视频会用 ffmpeg 抽关键帧与音轨交给 Cheng 多模态解读。</p>`
+    +`<button class="primary">保存点评设置</button></form><div id="shares-error" class="error" role="alert"></div>`)
+    +panel('最近识别与点评记录',`<div id="shares-history">${shareRows(s)}</div>`);
+}
+function bindShares(){
+  const form=$('#shares-config');if(!form)return;
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const btn=form.querySelector('button');btn.disabled=true;$('#shares-error').textContent='';
+    try{
+      await api('/api/shares/config',{
+        mode:form.elements.mode.value,
+        articles:form.elements.articles.checked,
+        channels:form.elements.channels.checked,
+        videos:form.elements.videos.checked,
+        ai_only:form.elements.ai_only.checked,
+        cooldown_seconds:Number(form.elements.cooldown_seconds.value),
+        max_per_hour:Number(form.elements.max_per_hour.value),
+        requirements:form.elements.requirements.value.trim(),
+        apply_all:form.elements.apply_all.checked,
+        group_id:state.wechat.target,
+        confirmed:true,
+      });
+      toast(form.elements.apply_all.checked?'已保存并同步到所有已接入微信群':'本群文章与视频点评设置已保存');
+      await refresh();
+    }catch(err){$('#shares-error').textContent=err.message;btn.disabled=false}
+  };
+  workspacePoll=setInterval(async()=>{if(page!=='shares')return;try{const s=await api('/api/shares');if(page!=='shares')return;state.real_bridge.shares=s;$('#shares-history').innerHTML=shareRows(s)}catch(e){clearInterval(workspacePoll);if($('#shares-error'))$('#shares-error').textContent=e.message}},5000);
 }

@@ -11,7 +11,7 @@ function switchWorkspace(id,route){
 }
 function workspacePicker(){
   const groups=state.workspaces?.items||[];
-  return `<label class="workspace-picker">当前会话<select id="workspace-select" aria-label="切换会话">${groups.filter(x=>x.status==='ready'&&x.group_id&&(!['daily','rules'].includes(page)||x.kind!=='direct')).map(x=>`<option value="${esc(x.id)}"${x.id===activeWorkspace?' selected':''}>${x.kind==='direct'?'私聊 · ':''}${esc(x.name)}</option>`).join('')}</select></label>`;
+  return `<label class="workspace-picker">当前会话<select id="workspace-select" aria-label="切换会话">${groups.filter(x=>x.status==='ready'&&x.group_id&&(!['daily','rules','welcome','relay','shares'].includes(page)||x.kind!=='direct')).map(x=>`<option value="${esc(x.id)}"${x.id===activeWorkspace?' selected':''}>${x.kind==='direct'?'私聊 · ':''}${esc(x.name)}</option>`).join('')}</select></label>`;
 }
 function bindWorkspacePicker(){
   const picker=$('#workspace-select');if(picker)picker.onchange=()=>switchWorkspace(picker.value);

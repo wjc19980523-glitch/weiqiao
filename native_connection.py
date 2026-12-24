@@ -186,7 +186,12 @@ class NativeWeChatConnection(WeChatConnection):
                               (room['local_id'], ACCOUNT, room['name'], 0))
                 p = self.profile(c)
                 p.update(rooms=rooms, last_verified=time.time(), detail='已读取可用群元数据，请核对群 ID；若未出现目标群，可稍后再次同步')
-                if not any(r['id'] == p['target'] and r['name'] == p['expected_group'] for r in rooms):
+                matched = next((r for r in rooms if r['id'] == p['target']), None) if p['target'] else None
+                if matched:
+                    if matched['name'] and matched['name'] != p['expected_group']:
+                        p['expected_group'] = matched['name']
+                        log(c, 'wechat.group_renamed', f"已绑定群名称已同步更新：{matched['name']}")
+                elif p['target']:
                     p.update(target='', receive_enabled=False)
                 self.save(p, c)
                 log(c, 'wechat.groups_synced', '开源服务群元数据已同步；未导入旧聊天')
@@ -231,11 +236,23 @@ class NativeWeChatConnection(WeChatConnection):
             if not groups or not groups[0]['enabled']:
                 return
             page = self.adapter.events(p.get('native_cursor', '0'))
+            welcome = getattr(self.service.real_bridge, 'welcome', None)
             for event in page['items']:
                 metadata = event.get('data', {})
+                if (welcome and event.get('kind') == 'group.updated'
+                        and metadata.get('groupId') == p['target']
+                        and (metadata.get('origin') == 'live' or metadata.get('membersRefreshed') is True)):
+                    welcome.request_check(0.0)
+                    continue
+                if (welcome and event.get('kind') == 'account.control_observed'
+                        and metadata.get('controlMessageType') in (10000, 10002)):
+                    welcome.request_check(1.5, refresh=True)
+                    continue
                 if event.get('kind') != 'message.committed' or metadata.get('threadId') != p['target'] or metadata.get('origin') not in ('live', 'local_send'):
                     continue
                 message = self.adapter.message(metadata['messageId'])
+                if welcome and message.get('type') in (10000, 10002) and metadata.get('origin') == 'live':
+                    welcome.request_check(1.5, refresh=True)
                 normalized = normalize_native_message(message, p['wxid'], p['target'], p['receive_since'],direct=p.get('target_kind')=='direct')
                 if normalized:
                     result = self.service.incoming(normalized, trusted_reference=True, native_details=message)

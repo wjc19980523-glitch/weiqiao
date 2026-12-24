@@ -54,12 +54,12 @@ def configure(directory, domain, count=3, proxy='caddy'):
         workers.append(dict(tenant=config['tenant'], gateway_key=config['gateway_key'], host=name))
         network = 'tenant-'+str(i)
         networks[network] = {}
-        services[name] = dict(common, command=['python','-m','cloud.worker'], mem_limit='640m', cpus=.5,
+        services[name] = dict(common, command=['python','-m','cloud.worker'], mem_limit='640m', cpus=1.5,
             environment={'WQ_WORKER_CONFIG':'/run/secrets/worker.json'},
             volumes=[data_dir(name), './'+name+'.json:/run/secrets/worker.json:ro'], networks=[network])
     write_private(directory/'portal.json', dict(origin=origin, workers=workers))
     services['portal'] = dict(common, build=dict(context='../..', dockerfile='cloud/Dockerfile'),
-        command=['python','-m','cloud.portal'], mem_limit='256m', cpus=.35,
+        command=['python','-m','cloud.portal'], mem_limit='256m', cpus=.8,
         environment={'WQ_PORTAL_CONFIG':'/run/secrets/portal.json'},
         volumes=[data_dir('portal-data'), './portal.json:/run/secrets/portal.json:ro'], networks=list(networks))
     write_private(directory/'Caddyfile', domain+''' {

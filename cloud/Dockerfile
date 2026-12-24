@@ -14,6 +14,7 @@ COPY cloud/download_runtime.py /app/cloud/download_runtime.py
 RUN python cloud/download_runtime.py
 COPY . /app
 RUN ln -s /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc /app/vendor/NotoSansCJKsc-Regular.otf \
+    && (test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc && ln -s /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc /app/vendor/NotoSansCJKsc-Bold.otf || true) \
     && mkdir /data && chown 10001:10001 /data
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--"]
