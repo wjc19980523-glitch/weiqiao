@@ -205,7 +205,7 @@ function renderShares(){
     +`<div class="form-grid"><label>群内冷却时间（秒）<input name="cooldown_seconds" type="number" min="10" max="3600" value="${esc(c.cooldown_seconds||30)}"></label><label>每小时最多总结条数<input name="max_per_hour" type="number" min="1" max="30" value="${esc(c.max_per_hour||8)}"></label></div>`
     +`<label>提炼侧重与点评要求<textarea name="requirements" rows="4" required>${esc(c.requirements||'')}</textarea></label>`
     +`<label class="check"><input type="checkbox" name="apply_all">同时应用到所有已接入的微信群</label>`
-    +`</div><p class="tiny muted">Cheng 会根据原文或视频体裁动态挑选核心积木（非固定模板），由平台本地渲染为新粗野主义信息长图发布。MP4 短视频会自动嵌入关键帧画面。</p>`
+    +`</div><p class="tiny muted">Cheng 会根据原文或视频体裁动态挑选核心积木（非固定模板），由平台本地渲染为新粗野主义信息长图发布。纯图片/超长图公众号会自动切片识图；MP4 短视频会自动嵌入关键帧画面。</p>`
     +`<button class="primary">保存点评设置</button></form><div id="shares-error" class="error" role="alert"></div>`)
     +panel('最近识别与解读长图记录',`<div id="shares-history">${shareRows(s)}</div><div id="shares-preview" class="report" hidden></div>`);
 }

@@ -10,7 +10,12 @@ from PIL import Image
 
 from agent_wechat import normalize_native_message
 from integrations import Invalid
-from share_review import _ArticleHTMLParser, fetch_article_text
+from share_review import (
+    _ArticleHTMLParser,
+    fetch_article_text,
+    fetch_public_image,
+    slice_or_fit_article_image,
+)
 from share_review_image import build_share_card, render_share_image
 from test_connections import test_dns
 import test_reporting as fixture
@@ -370,6 +375,123 @@ class ShareReviewTests(unittest.TestCase):
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
         self.assertEqual(meta['blocks'][0]['type'], 'media_frames')
         self.assertEqual(meta['blocks'][0]['frame_count'], 3)
+
+    def test_image_only_and_long_infographic_article_slices_for_multimodal_review(self):
+        # 1. HTML parser extracts WeChat data-src images, skips decorative small icons/QR codes, and supports swipe albums
+        html = '''<html><head><title>2026 AI 行业全景长图</title></head><body>
+        <div id="js_content">
+          <img data-src="https://mmbiz.qpic.cn/mmbiz_png/tiny_icon/0?wx_fmt=png" data-w="48">
+          <img class="qrcode_img" data-src="https://mmbiz.qpic.cn/mmbiz_png/qr/0?wx_fmt=png" data-w="400">
+          <img data-src="https://mmbiz.qpic.cn/mmbiz_png/long_infographic/0?wx_fmt=png" data-w="1080">
+          <img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/chart_2/0?wx_fmt=jpeg" data-w="1080">
+        </div></body></html>'''
+        parser = _ArticleHTMLParser()
+        parser.feed(html)
+        _, _, body_text = parser.extract()
+        self.assertEqual(body_text, '')
+        urls = parser.extract_images(html, 'https://mp.weixin.qq.com/s/demo')
+        self.assertEqual(urls, [
+            'https://mmbiz.qpic.cn/mmbiz_png/long_infographic/0?wx_fmt=png',
+            'https://mmbiz.qpic.cn/mmbiz_jpg/chart_2/0?wx_fmt=jpeg',
+        ])
+
+        swipe_html = '''<html><head><title>多图轮播公众号</title></head><body>
+        <script>var picture_page_info_list = [{cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/slide1/0?wx_fmt=jpeg\\x26amp;tp=webp'}];</script>
+        </body></html>'''
+        p2 = _ArticleHTMLParser()
+        p2.feed(swipe_html)
+        self.assertEqual(
+            p2.extract_images(swipe_html),
+            ['https://mmbiz.qpic.cn/mmbiz_jpg/slide1/0?wx_fmt=jpeg&tp=webp'],
+        )
+
+        # SSRF guard on image fetcher refuses loopback/private hosts
+        self.assertEqual(fetch_public_image('http://127.0.0.1/secret.png'), b'')
+
+        # Decorative thin banner (e.g. 1080x60) is filtered out; tall 1080x5400 RGBA infographic is sliced into 3 readable JPEGs
+        banner_buf = io.BytesIO()
+        Image.new('RGB', (1080, 60), '#FF0000').save(banner_buf, format='PNG')
+        self.assertEqual(slice_or_fit_article_image(banner_buf.getvalue(), avail_slots=4), [])
+
+        tall_buf = io.BytesIO()
+        tall_im = Image.new('RGBA', (1080, 5400), (255, 255, 255, 0))
+        tall_im.save(tall_buf, format='PNG')
+        slices = slice_or_fit_article_image(tall_buf.getvalue(), avail_slots=3)
+        self.assertEqual(len(slices), 3)
+        for sl_bytes, sl_label in slices:
+            self.assertTrue(sl_bytes.startswith(b'\xff\xd8'))
+            self.assertIn('长图分段', sl_label)
+
+        # 2. End-to-end pure-image Official Account post -> attaches slices to Cheng -> renders clean Neo-Brutalist summary card
+        self.enable_shares('auto')
+        raw_img_post = {
+            'id': 'native-img-art-1',
+            'link': {
+                'title': '一图看懂 2026 Agent 基础设施全景',
+                'sourceName': 'AI研究院',
+                'url': 'https://mp.weixin.qq.com/s/infographic-post',
+                'description': '',
+            },
+        }
+        with patch(
+            'share_review.fetch_article_content',
+            return_value=('网页标题：一图看懂 2026 Agent 基础设施全景', ['https://mmbiz.qpic.cn/mmbiz_png/long_infographic/0'], ''),
+        ), patch('share_review.fetch_public_image', return_value=tall_buf.getvalue()):
+            res = self.svc.incoming(
+                {
+                    'account_id': 'wechat-pending', 'group_id': 'wechat:100@chatroom',
+                    'external_id': 'ext-img-art-1', 'sender_id': 'wxid_user1', 'type': 'article',
+                    'text': '【公众号/链接】一图看懂 2026 Agent 基础设施全景', 'mentioned': False, 'is_self': False,
+                    'origin': 'user', 'timestamp': '2026-11-15T12:30:00+08:00',
+                },
+                trusted_reference=True, native_details=raw_img_post,
+            )
+            self.bridge.shares._process_item(res['id'])
+
+        self.tick()
+        req = self.requests[-1]
+        self.assertIn('attachments', req)
+        self.assertEqual(len(req['attachments']), 3)
+        self.assertIn('长图分段 1/3', req['attachments'][0]['notice'])
+        payload = json.loads(req['text'])
+        self.assertIn('主要以图片/长图形式呈现内容', payload['item']['note'])
+
+        # Bot inspects attached slices and replies with dynamic blocks; output summary card stays clean (no nested long-image frames)
+        self.callback(json.dumps({
+            'decision': 'reply',
+            'reason': 'AI基础设施长图总结',
+            'card': {
+                'eyebrow': 'INFOGRAPHIC DIGEST',
+                'title': '2026 Agent 基础设施三层架构全景',
+                'lead': '从长图拆解可见：**沙箱运行时、持久记忆与确定性工具鉴权**已成为三大标准底座。',
+                'sticker': '长图精粹',
+                'hero_color': 'yellow',
+                'blocks': [
+                    {
+                        'type': 'points',
+                        'section_title': '长图核心脉络',
+                        'section_tag': '3 LAYERS',
+                        'items': [
+                            {'badge': '01', 'title': '沙箱执行层', 'text': '隔离代码与浏览器操作边界。'},
+                            {'badge': '02', 'title': '工具协议层', 'text': '统一鉴权与幂等回执校验。'},
+                        ],
+                    },
+                    {
+                        'type': 'callout',
+                        'color': 'green',
+                        'label': 'CHENG 锐评',
+                        'title': '基础设施正在快速收敛',
+                        'text': '应用层团队无需重复造底层沙箱轮子。',
+                    },
+                ],
+            },
+        }, ensure_ascii=False))
+        self.tick()
+
+        self.assertEqual(len(self.report_sends), 1)
+        meta_path = self.directory / 'report-images' / f"{req['correlation_id']}.json"
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        self.assertTrue(all(b['type'] != 'media_frames' for b in meta['blocks']))
 
 
 if __name__ == '__main__':

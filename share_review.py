@@ -1,7 +1,9 @@
 """Automatic summary & AI-perspective commentary for forwarded articles, Channels videos & MP4 videos."""
 import gzip
+from html import unescape
 from html.parser import HTMLParser
 import http.client
+import io
 import ipaddress
 import json
 from pathlib import Path
@@ -38,10 +40,16 @@ DEFAULTS = {
 
 MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 8000
+MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
 USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+)
+
+_DECORATIVE_IMG_HINTS = (
+    'qrcode', 'avatar', 'headimg', 'emoji', 'smiley', 'reward',
+    'icon_', '/icon', 'spacer', 'blank.gif', '1x1',
 )
 
 
@@ -55,35 +63,71 @@ class _ArticleHTMLParser(HTMLParser):
         self.in_title = False
         self.title_parts = []
         self.meta_desc = ''
+        self.og_image = ''
         self.js_content_depth = 0
         self.article_depth = 0
         self.js_parts = []
         self.article_parts = []
         self.body_parts = []
+        self.js_images = []
+        self.article_images = []
+        self.body_images = []
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
-        attr_map = dict(attrs)
+        attr_map = {k.lower(): (v or '') for k, v in attrs if k}
         if tag == 'title':
             self.in_title = True
             return
         if tag == 'meta':
             name = (attr_map.get('name') or attr_map.get('property') or '').lower()
-            content = (attr_map.get('content') or '').strip()
+            content = attr_map.get('content', '').strip()
             if content and name in ('description', 'og:description') and not self.meta_desc:
                 self.meta_desc = content
+            elif content and name in ('og:image', 'twitter:image') and not self.og_image:
+                self.og_image = content
             return
         if tag in self.SKIP_TAGS:
             self.skip_depth += 1
             return
         if self.skip_depth:
             return
-        if attr_map.get('id') == 'js_content' or self.js_content_depth:
+        if attr_map.get('id') in ('js_content', 'img_content', 'js_image_content') or self.js_content_depth:
             self.js_content_depth += 1
         if tag in ('article', 'main') or self.article_depth:
             self.article_depth += 1
+        if tag == 'img':
+            self._record_img(attr_map)
+            return
         if tag in self.BLOCK_TAGS:
             self._append('\n')
+
+    def _record_img(self, attr_map):
+        candidate = ''
+        for key in ('data-src', 'data-original', 'data-actualsrc', 'data-lazy-src', 'src'):
+            val = attr_map.get(key, '').strip()
+            if val and not val.lower().startswith(('data:', 'javascript:', 'about:')):
+                candidate = val
+                break
+        if not candidate:
+            return
+        meta_blob = ' '.join((
+            candidate,
+            attr_map.get('class', ''),
+            attr_map.get('id', ''),
+            attr_map.get('alt', ''),
+        )).lower()
+        if any(h in meta_blob for h in _DECORATIVE_IMG_HINTS):
+            return
+        for w_key in ('data-w', 'width'):
+            raw_w = re.sub(r'[^0-9]', '', attr_map.get(w_key, ''))
+            if raw_w and int(raw_w) < 180:
+                return
+        if self.js_content_depth:
+            self.js_images.append(candidate)
+        if self.article_depth:
+            self.article_images.append(candidate)
+        self.body_images.append(candidate)
 
     def handle_endtag(self, tag):
         tag = tag.lower()
@@ -134,6 +178,35 @@ class _ArticleHTMLParser(HTMLParser):
         fallback = self._clean(self.body_parts)
         return title, self.meta_desc, (fallback or self.meta_desc)[:MAX_ARTICLE_CHARS]
 
+    def extract_images(self, html_raw='', base_url=''):
+        """Return deduplicated content image URLs (body <img>, WeChat swipe album cdn_url, or og:image)."""
+        chosen = self.js_images or self.article_images or self.body_images
+        candidates = list(chosen)
+        # Support WeChat Official Account multi-image swipe posts (picture_page_info_list)
+        if not candidates and html_raw:
+            for m in re.finditer(r'''cdn_url\s*:\s*['"](https?://mmbiz\.qpic\.cn/[^'"]+)['"]''', html_raw):
+                raw_u = m.group(1).replace('\\x26amp;', '&').replace('\\x26', '&').replace('\\/', '/')
+                candidates.append(unescape(raw_u))
+        body_len = len(self._clean(self.js_parts or self.article_parts or self.body_parts))
+        if not candidates and self.og_image and body_len < 200:
+            candidates.append(self.og_image)
+
+        urls = []
+        seen = set()
+        for raw_u in candidates:
+            u = unescape(raw_u.strip())
+            if base_url:
+                u = urljoin(base_url, u)
+            parts = urlsplit(u)
+            if parts.scheme not in ('http', 'https') or not parts.hostname:
+                continue
+            if u not in seen:
+                seen.add(u)
+                urls.append(u)
+            if len(urls) >= 8:
+                break
+        return urls
+
 
 def _resolve_public_ips(host, port):
     addrs = []
@@ -149,23 +222,23 @@ def _resolve_public_ips(host, port):
     return addrs
 
 
-def fetch_article_text(url, *, timeout=10):
-    """Fetch public article HTML with SSRF protection and extract readable plain text."""
+def fetch_article_content(url, *, timeout=10):
+    """Fetch public article HTML with SSRF protection; extract readable text and content image URLs."""
     current = (url or '').strip()
     if not current:
-        return '', '未提供文章链接'
+        return '', [], '未提供文章链接'
     for _ in range(5):
         parts = urlsplit(current)
         if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
-            return '', '文章链接协议或格式不支持自动抓取'
+            return '', [], '文章链接协议或格式不支持自动抓取'
         port = parts.port or (443 if parts.scheme == 'https' else 80)
         if port not in (80, 443):
-            return '', '文章链接端口不在允许范围'
+            return '', [], '文章链接端口不在允许范围'
         host = parts.hostname.encode('idna').decode('ascii').lower()
         try:
             ips = _resolve_public_ips(host, port)
         except Exception:
-            return '', '文章链接解析失败或指向非公网地址'
+            return '', [], '文章链接解析失败或指向非公网地址'
 
         target_path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
         conn = None
@@ -190,14 +263,14 @@ def fetch_article_text(url, *, timeout=10):
                 loc = resp.getheader('Location', '').strip()
                 resp.read(1024)
                 if not loc:
-                    return '', '文章链接重定向无效'
+                    return '', [], '文章链接重定向无效'
                 current = urljoin(current, loc)
                 continue
             if resp.status != 200:
-                return '', f'网页返回状态码 HTTP {resp.status}'
+                return '', [], f'网页返回状态码 HTTP {resp.status}'
             ctype = (resp.getheader('Content-Type') or '').lower()
             if ctype and not any(t in ctype for t in ('text/', 'html', 'xml', 'json')):
-                return '', '链接不是网页正文格式'
+                return '', [], '链接不是网页正文格式'
             raw = resp.read(MAX_HTML_BYTES + 1)
             if len(raw) > MAX_HTML_BYTES:
                 raw = raw[:MAX_HTML_BYTES]
@@ -223,21 +296,180 @@ def fetch_article_text(url, *, timeout=10):
             parser = _ArticleHTMLParser()
             parser.feed(html)
             page_title, meta_desc, text = parser.extract()
-            if not text:
-                return '', '网页未提取到可见正文（可能需要登录或动态渲染）'
+            images = parser.extract_images(html, current)
+            if not text and not images:
+                return '', [], '网页未提取到可见正文或正文图片（可能需要登录或动态渲染）'
             prefix = f'网页标题：{page_title}\n' if page_title else ''
-            if meta_desc and meta_desc not in text[:300]:
+            if meta_desc and meta_desc not in (text or '')[:300]:
                 prefix += f'页面简介：{meta_desc}\n'
-            return (prefix + text)[:MAX_ARTICLE_CHARS], ''
+            combined = (prefix + text).strip()[:MAX_ARTICLE_CHARS]
+            return combined, images, ''
         except Exception:
-            return '', '抓取网页正文超时或连接失败'
+            return '', [], '抓取网页正文超时或连接失败'
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-    return '', '文章链接重定向次数过多'
+    return '', [], '文章链接重定向次数过多'
+
+
+def fetch_article_text(url, *, timeout=10):
+    """Fetch public article HTML with SSRF protection and extract readable plain text."""
+    text, _, note = fetch_article_content(url, timeout=timeout)
+    return text, note
+
+
+_DEFAULT_FETCH_ARTICLE_TEXT = fetch_article_text
+
+
+def fetch_public_image(url, *, referer='', timeout=8):
+    """Download a public article image with SSRF validation and bounded byte limit."""
+    current = (url or '').strip()
+    if not current:
+        return b''
+    for _ in range(3):
+        parts = urlsplit(current)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+            return b''
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        if port not in (80, 443):
+            return b''
+        host = parts.hostname.encode('idna').decode('ascii').lower()
+        try:
+            ips = _resolve_public_ips(host, port)
+        except Exception:
+            return b''
+
+        target_path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+        conn = None
+        try:
+            if parts.scheme == 'https':
+                ctx = ssl.create_default_context()
+                conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+                sock = socket.create_connection((ips[0], port), timeout)
+                conn.sock = ctx.wrap_socket(sock, server_hostname=host)
+            else:
+                conn = http.client.HTTPConnection(ips[0], port, timeout=timeout)
+            headers = {
+                'Host': parts.netloc,
+                'User-Agent': USER_AGENT,
+                'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
+            }
+            if referer:
+                headers['Referer'] = referer
+            conn.request('GET', target_path, headers=headers)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader('Location', '').strip()
+                resp.read(1024)
+                if not loc:
+                    return b''
+                current = urljoin(current, loc)
+                continue
+            if resp.status != 200:
+                return b''
+            ctype = (resp.getheader('Content-Type') or '').lower()
+            if ctype and not (ctype.startswith('image/') or 'octet-stream' in ctype):
+                return b''
+            raw = resp.read(MAX_ARTICLE_IMAGE_BYTES + 1)
+            if not raw or len(raw) > MAX_ARTICLE_IMAGE_BYTES:
+                return b''
+            return raw
+        except Exception:
+            return b''
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return b''
+
+
+def slice_or_fit_article_image(raw_bytes, *, avail_slots=4):
+    """Filter decorative banners, flatten transparency onto white, and slice tall infographics into readable JPEGs."""
+    if not raw_bytes or avail_slots <= 0:
+        return []
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(raw_bytes))
+        w, h = im.size
+        if w < 220 or h < 140 or w * h > 60_000_000:
+            return []
+        # Skip thin horizontal divider bars / "click to follow" banners
+        if w / max(1, h) > 6.8:
+            return []
+        if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
+            rgba = im.convert('RGBA')
+            bg = Image.new('RGB', rgba.size, '#FFFFFF')
+            bg.paste(rgba, (0, 0), rgba)
+            im = bg
+        else:
+            im = im.convert('RGB')
+
+        # Tall infographic / long-scroll image: slice vertically with 80px overlap so small text stays crisp
+        if h >= 2000 and (h / max(1, w)) >= 2.4 and avail_slots >= 2:
+            if w > 1440:
+                new_h = max(1, int(round(h * (1440.0 / w))))
+                im = im.resize((1440, new_h), Image.Resampling.LANCZOS)
+                w, h = im.size
+            n_slices = min(avail_slots, max(2, min(4, (h + 1100) // 2000)))
+            step = h / n_slices
+            overlap = 80
+            outputs = []
+            for idx in range(n_slices):
+                top = max(0, int(idx * step) - (overlap // 2 if idx > 0 else 0))
+                bot = min(h, int((idx + 1) * step) + (overlap // 2 if idx < n_slices - 1 else 0))
+                if bot - top < 120:
+                    continue
+                part = im.crop((0, top, w, bot))
+                if part.width > 1440 or part.height > 3600:
+                    part = ImageOps.contain(part, (1440, 3600), method=Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                part.save(buf, format='JPEG', quality=88, optimize=True)
+                outputs.append((buf.getvalue(), f'公众号长图分段 {idx + 1}/{n_slices}（自上而下连续阅读）'))
+            return outputs
+
+        if w > 1600 or h > 2400:
+            im = ImageOps.contain(im, (1600, 2400), method=Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format='JPEG', quality=88, optimize=True)
+        return [(buf.getvalue(), '')]
+    except Exception:
+        return []
+
+
+def collect_article_images(image_urls, *, article_url='', max_slots=4):
+    """Download and normalize up to max_slots content JPEGs / long-image slices from an article."""
+    if not image_urls or max_slots <= 0:
+        return []
+    parts = urlsplit(article_url or '')
+    referer = f'{parts.scheme}://{parts.netloc}/' if parts.scheme in ('http', 'https') and parts.netloc else ''
+    results = []
+    started = time.monotonic()
+    for img_url in image_urls[:6]:
+        if len(results) >= max_slots or (time.monotonic() - started) > 18.0:
+            break
+        raw = fetch_public_image(img_url, referer=referer, timeout=8)
+        if not raw:
+            continue
+        prepared = slice_or_fit_article_image(raw, avail_slots=max_slots - len(results))
+        for jpg_bytes, label in prepared:
+            results.append((jpg_bytes, label))
+            if len(results) >= max_slots:
+                break
+    total_regular = sum(1 for _, lbl in results if not lbl)
+    reg_idx = 0
+    labeled = []
+    for jpg_bytes, lbl in results:
+        if lbl:
+            labeled.append((jpg_bytes, lbl))
+        else:
+            reg_idx += 1
+            labeled.append((jpg_bytes, f'公众号正文图片 {reg_idx}/{total_regular}'))
+    return labeled
 
 
 def extract_video_media(mp4_bytes):
@@ -723,8 +955,34 @@ class ShareReview:
         attachments = []  # list of (blob_info_dict, notice_str)
 
         if kind == 'article':
-            self._update_item(mid, state='preparing', started_prepare=time.time(), detail='正在抓取文章正文')
-            extracted_text, fetch_note = fetch_article_text(item['url'])
+            self._update_item(mid, state='preparing', started_prepare=time.time(), detail='正在抓取文章正文与配图')
+            if fetch_article_text is not _DEFAULT_FETCH_ARTICLE_TEXT:
+                extracted_text, fetch_note = fetch_article_text(item['url'])
+                image_urls = []
+            else:
+                extracted_text, image_urls, fetch_note = fetch_article_content(item['url'])
+            # Strip metadata prefix lines when measuring actual body length
+            body_only = '\n'.join(
+                ln for ln in (extracted_text or '').splitlines()
+                if not ln.startswith(('网页标题：', '页面简介：'))
+            ).strip()
+            if image_urls:
+                # Image-heavy / infographic posts (< 900 chars) get all 4 visual slots; long text articles get up to 2 key charts
+                slot_budget = 4 if len(body_only) < 900 else 2
+                self._update_item(mid, detail='正在提取公众号正文图片以供多模态识别')
+                for jpg_bytes, img_notice in collect_article_images(image_urls, article_url=item['url'], max_slots=slot_budget):
+                    try:
+                        blob = self.b.media.bytes.put(jpg_bytes, 'image/jpeg', 'image')
+                        attachments.append((blob, img_notice))
+                    except Exception:
+                        continue
+            if attachments and len(body_only) < 300:
+                fetch_note = (
+                    f'该公众号文章主要以图片/长图形式呈现内容（已提取 {len(attachments)} 张正文图片/分段图放入 attachments），'
+                    '请务必用本次 callback_token 下载查看全部图片，完整识别图中的文字、表格与核心观点后再提炼总结。'
+                )
+            elif attachments:
+                fetch_note = f'除正文文字外，已提取 {len(attachments)} 张文章核心配图放入 attachments，可下载查看图中的架构图、海报或数据表。'
 
         elif kind == 'channel':
             self._update_item(mid, state='preparing', started_prepare=time.time(), detail='正在整理视频号文案与封面')
@@ -836,7 +1094,7 @@ class ShareReview:
             'requirements': p['requirements'],
             'instructions': (
                 f'群友刚刚转发了一条【{kind_cn}】。请根据 item 中的资料'
-                + ('以及 attachments 中的视频关键帧/音轨/封面图（用本次 callback_token 下载查看）' if attachments else '')
+                + ('以及 attachments 中的文章正文图片/长图分段/视频关键帧/音轨/封面图（务必用本次 callback_token 实际下载查看图片文字与画面细节）' if attachments else '')
                 + '完成分析，输出结构化 JSON 供平台渲染为「新粗野主义」总结长图。\n'
                 + filter_rule + '\n'
                 + '【非固定模板·动态积木规则】不要死板套用同一套目录！请根据这篇内容的真实体裁，从下方积木池里自由挑选最契合的 2–5 个积木组合成 blocks（无对应信息时绝不硬凑；视频类无需你输出图片块，平台会自动嵌入抽帧画面）：\n'
