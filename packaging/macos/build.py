@@ -25,12 +25,12 @@ CODE=RES+'platform/'
 PYTHON=RES+'python/'
 SOURCES='''agent_wechat app bot_preferences bridge_timing callback_auth callback_gateway
 callback_runtime chat_context chat_delivery chat_documents chat_media connection_setup
-connections core_features db document_reader feedback grok_input grok_scheduler grok_tools
-group_workspaces integrations launch local_credentials macos_keychain macos_launcher
+connections core_features db document_reader external_relay feedback grok_input grok_scheduler grok_tools
+group_welcome group_workspaces integrations launch local_credentials macos_keychain macos_launcher
 macos_process media_bytes media_delivery media_samples native_connection native_runtime
 owned_process pdf_reader_worker personal_reports private_todos prepare_callback real_bridge reminder_dispatcher
 reminders report_delivery report_image report_image_pillow reporting runtime_platform
-schedule_parser service wechat wechat_runtime'''.split()
+schedule_parser service share_review share_review_image wechat wechat_runtime'''.split()
 STATIC='''app.js connections.js core.js groups.js index.html media.js memory.js personal.js
 setup.js style.css wechat.js workspace.css workspace.js'''.split()
 PDF_SHA='47cca6b24bdcf4c4d65b5f7b8b972535c61710a061261e737688777cfd9a7bfb'

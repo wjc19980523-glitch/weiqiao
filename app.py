@@ -304,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
             data,mime=self.server.bridge.media.delivery.content(match[1]);return self.reply(200,data,content_type=mime)
         if path.startswith('/api/report-image/'):
             return self.reply(200,self.server.bridge.images.content(path.removeprefix('/api/report-image/')),content_type='image/jpeg')
+        if path.startswith('/api/shares/image/'):
+            return self.reply(200,self.server.bridge.images.content(path.removeprefix('/api/shares/image/')),content_type='image/jpeg')
         if path == '/api/connection':
             connection=self.server.connections.snapshot()
             wechat=self.server.wechat.snapshot()
@@ -491,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, result)
         if path == '/api/relay/config':
             return self.reply(200,self.server.bridge.relay.configure(d))
+        if path == '/api/shares/send-image':
+            return self.reply(200,self.server.bridge.images.send(d))
         if path == '/api/shares/config':
             apply_all = d.pop('apply_all', False)
             if type(apply_all) is not bool:

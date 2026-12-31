@@ -63,7 +63,7 @@ function organizeWorkspace(){
 function capabilityResults(b){return (b?.capability_tests||[]).map((x,i)=>`<details class="fold" ${i===0?'open':''}><summary>${esc(x.question)} · ${esc(({queued:'等待提交',submitting:'正在提交',waiting:'Cheng 正在处理',received:'已回传',draft:'结果已收到 · 未发送微信',failed:'提交失败',uncertain:'等待核对',expired:'已超时'})[x.state]||x.state)}</summary><div class="fold-body"><p class="tiny muted">${esc(x.detail)}</p>${x.response?`<pre class="report">${esc(x.response)}</pre>`:''}</div></details>`).join('')}
 function bridgeTimings(b){
   const duration=x=>x==null?'—':`${Number(x).toFixed(1)} 秒`;
-  return table(['任务时间 / 状态','平台排队','Cheng 往返','回传后处理'],(b?.timings||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}<br><small>${esc(({chat:'聊天',feedback:'适时反馈',report_daily:'日报',report_weekly:'周报'})[x.kind]||x.kind)} · ${esc(({queued:'排队',submitting:'提交中',waiting:'等待回传',received:'已回传',sent:'已发送',draft:'仅草稿',failed:'失败',expired:'超时',uncertain:'待核对',cancelled:'已取消',skipped:'保持沉默'})[x.state]||x.state)}</small></td><td>${duration(x.queue_seconds)}</td><td>${x.waiting_seconds!=null?'已等待 '+duration(x.waiting_seconds):duration(x.bot_roundtrip_seconds)}</td><td>${duration(x.delivery_seconds)}</td></tr>`));
+  return table(['任务时间 / 状态','平台排队','Cheng 往返','回传后处理'],(b?.timings||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}<br><small>${esc(({chat:'聊天',feedback:'适时反馈',report_daily:'日报',report_weekly:'周报',share_review:'文章视频解读'})[x.kind]||x.kind)} · ${esc(({queued:'排队',submitting:'提交中',waiting:'等待回传',received:'已回传',image_draft:'图片草稿',uploading:'上传图片',image_sending:'等待图片回执',sent:'已发送',draft:'仅草稿',failed:'失败',expired:'超时',uncertain:'待核对',cancelled:'已取消',skipped:'保持沉默'})[x.state]||x.state)}</small></td><td>${duration(x.queue_seconds)}</td><td>${x.waiting_seconds!=null?'已等待 '+duration(x.waiting_seconds):duration(x.bot_roundtrip_seconds)}</td><td>${duration(x.delivery_seconds)}</td></tr>`));
 }
 function bindCapabilityTest(){
   const form=$('#cheng-capability-form');if(!form)return;
@@ -188,26 +188,46 @@ function bindRelay(){
   workspacePoll=setInterval(async()=>{if(page!=='relay')return;try{const r=await api('/api/relay');if(page!=='relay')return;state.real_bridge.relay=r;$('#relay-history').innerHTML=relayRows(r)}catch(e){clearInterval(workspacePoll);if($('#relay-error'))$('#relay-error').textContent=e.message}},5000);
 }
 
-const shareStates={pending:'等待抓取',downloading:'下载视频中',preparing:'提取内容中',queued:'排队交给 Cheng',waiting:'Cheng 分析中',sent:'已点评并发送',draft:'草稿待确认',skipped:'智能跳过',failed:'处理失败',cancelled:'已取消',uncertain:'发送未确认',ignored:'未开启'};
+const shareStates={pending:'等待抓取',downloading:'下载视频中',preparing:'提取内容中',queued:'排队交给 Cheng',waiting:'Cheng 分析中',received:'生成长图中',image_draft:'图片草稿待确认',uploading:'上传图片中',submitting:'提交图片中',image_sending:'等待图片回执',sent:'已发解读长图',draft:'草稿待确认',skipped:'智能跳过',failed:'处理失败',cancelled:'已取消',uncertain:'发送未确认',ignored:'未开启'};
 const shareKinds={article:'公众号 / 链接',channel:'视频号卡片',video:'MP4 短视频'};
 function shareRows(s){
-  return table(['时间（北京）','类型 / 内容','状态','点评预览'],(s.history||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}</td><td class="wrap"><strong>${esc(shareKinds[x.kind]||x.kind)}</strong><br>${esc(x.title||x.url||'—')}${x.source_name?`<br><small>${esc(x.source_name)}</small>`:''}</td><td class="wrap">${esc(shareStates[x.state]||x.state)}<br><small>${esc(x.detail)}</small></td><td class="wrap">${esc(x.reply_preview||'—')}</td></tr>`));
+  return table(['时间（北京）','类型 / 内容','状态','内容提要与长图'],(s.history||[]).map(x=>`<tr><td>${esc(timeCN(x.created_at))}</td><td class="wrap"><strong>${esc(shareKinds[x.kind]||x.kind)}</strong><br>${esc(x.title||x.url||'—')}${x.source_name?`<br><small>${esc(x.source_name)}</small>`:''}</td><td class="wrap">${esc(shareStates[x.state]||x.state)}<br><small>${esc(x.detail)}</small></td><td class="wrap">${esc(x.reply_preview||'—')}${x.image?`<div class="actions"><button type="button" data-share-image="${esc(x.job_id)}">${x.image.state==='image_draft'?'预览并发送长图':'查看解读长图'}</button></div>`:''}</td></tr>`));
 }
 function renderShares(){
   const s=state.real_bridge?.shares;
   if(!s)return panel('文章与视频点评','后台更新后可在这里管理。');
   const c=s.config||{};
-  return panel('自动摘要与 AI 点评设置',`<p>当前群：<strong>${esc(state.wechat.expected_group||'尚未选择')}</strong> · ${badge(c.mode==='auto'?'自动点评并发送':c.mode==='draft'?'仅生成草稿':'已关闭',c.mode==='off'?'off':'')}</p>`
+  return panel('自动总结与新粗野主义长图设置',`<p>当前群：<strong>${esc(state.wechat.expected_group||'尚未选择')}</strong> · ${badge(c.mode==='auto'?'自动发解读长图':c.mode==='draft'?'仅生成图片草稿':'已关闭',c.mode==='off'?'off':'')}</p>`
     +`<form id="shares-config"><div class="stack">`
-    +`<label>处理方式<select name="mode"><option value="auto"${c.mode==='auto'?' selected':''}>转发后自动分析并回复到群</option><option value="draft"${c.mode==='draft'?' selected':''}>仅生成草稿（确认后再发）</option><option value="off"${c.mode==='off'?' selected':''}>关闭</option></select></label>`
+    +`<label>处理方式<select name="mode"><option value="auto"${c.mode==='auto'?' selected':''}>转发后自动生成解读长图并发送到群</option><option value="draft"${c.mode==='draft'?' selected':''}>仅生成图片草稿（预览确认后再发）</option><option value="off"${c.mode==='off'?' selected':''}>关闭</option></select></label>`
     +`<div class="checks"><label><input type="checkbox" name="articles"${checked(c.articles)}>公众号文章 / 网页链接</label><label><input type="checkbox" name="channels"${checked(c.channels)}>微信视频号卡片（文案+封面）</label><label><input type="checkbox" name="videos"${checked(c.videos)}>群内 MP4 短视频（抽帧+音轨）</label></div>`
-    +`<label class="check"><input type="checkbox" name="ai_only"${checked(c.ai_only)}>智能筛选：仅对 AI / 科技 / 商业 / 效率相关内容点评，纯生活娱乐保持沉默</label>`
-    +`<div class="form-grid"><label>群内冷却时间（秒）<input name="cooldown_seconds" type="number" min="10" max="3600" value="${esc(c.cooldown_seconds||30)}"></label><label>每小时最多点评条数<input name="max_per_hour" type="number" min="1" max="30" value="${esc(c.max_per_hour||8)}"></label></div>`
-    +`<label>点评风格与要求<textarea name="requirements" rows="4" required>${esc(c.requirements||'')}</textarea></label>`
+    +`<label class="check"><input type="checkbox" name="ai_only"${checked(c.ai_only)}>智能筛选：仅对 AI / 科技 / 商业 / 效率相关内容总结发图，纯生活娱乐保持沉默</label>`
+    +`<div class="form-grid"><label>群内冷却时间（秒）<input name="cooldown_seconds" type="number" min="10" max="3600" value="${esc(c.cooldown_seconds||30)}"></label><label>每小时最多总结条数<input name="max_per_hour" type="number" min="1" max="30" value="${esc(c.max_per_hour||8)}"></label></div>`
+    +`<label>提炼侧重与点评要求<textarea name="requirements" rows="4" required>${esc(c.requirements||'')}</textarea></label>`
     +`<label class="check"><input type="checkbox" name="apply_all">同时应用到所有已接入的微信群</label>`
-    +`</div><p class="tiny muted">公众号文章会自动抓取正文；视频号基于完整文案、封面图与联网背景分析；MP4 短视频会用 ffmpeg 抽关键帧与音轨交给 Cheng 多模态解读。</p>`
+    +`</div><p class="tiny muted">Cheng 会根据原文或视频体裁动态挑选核心积木（非固定模板），由平台本地渲染为新粗野主义信息长图发布。MP4 短视频会自动嵌入关键帧画面。</p>`
     +`<button class="primary">保存点评设置</button></form><div id="shares-error" class="error" role="alert"></div>`)
-    +panel('最近识别与点评记录',`<div id="shares-history">${shareRows(s)}</div>`);
+    +panel('最近识别与解读长图记录',`<div id="shares-history">${shareRows(s)}</div><div id="shares-preview" class="report" hidden></div>`);
+}
+function bindShareHistory(){
+  document.querySelectorAll('[data-share-image]').forEach(b=>b.onclick=()=>{
+    const item=(state.real_bridge?.shares?.history||[]).find(x=>x.job_id===b.dataset.shareImage);
+    const box=$('#shares-preview');if(!item||!item.image||!box)return;
+    box.hidden=false;box.textContent=`${shareKinds[item.kind]||item.kind} · ${item.title||'内容解读'}\n`;
+    const url=scopedPath(item.image.url);
+    const link=document.createElement('a');link.href=url;link.target='_blank';link.rel='noopener';link.textContent='查看原图 / 另存图片';box.append(link);
+    const img=document.createElement('img');img.src=url;img.alt='文章与视频新粗野主义解读长图';img.style.cssText='display:block;max-width:100%;width:520px;margin-top:16px';box.append(img);
+    if(item.image.state==='image_draft'){
+      const send=document.createElement('button');send.className='primary';send.textContent='核对并发送这张解读长图…';box.prepend(send);
+      send.onclick=async()=>{
+        if(!confirm(`确认将「${item.title||'该条内容'}」的解读长图发送到群「${state.wechat.expected_group}」？（最多一次）`))return;
+        send.disabled=true;$('#shares-error').textContent='';
+        try{await api('/api/shares/send-image',{id:item.job_id,confirmed:true});toast('解读长图发送已提交，请查看回执状态');await refresh()}
+        catch(err){$('#shares-error').textContent=err.message;send.disabled=false}
+      };
+    }
+    box.scrollIntoView({behavior:'smooth'});
+  });
 }
 function bindShares(){
   const form=$('#shares-config');if(!form)return;
@@ -232,5 +252,6 @@ function bindShares(){
       await refresh();
     }catch(err){$('#shares-error').textContent=err.message;btn.disabled=false}
   };
-  workspacePoll=setInterval(async()=>{if(page!=='shares')return;try{const s=await api('/api/shares');if(page!=='shares')return;state.real_bridge.shares=s;$('#shares-history').innerHTML=shareRows(s)}catch(e){clearInterval(workspacePoll);if($('#shares-error'))$('#shares-error').textContent=e.message}},5000);
+  bindShareHistory();
+  workspacePoll=setInterval(async()=>{if(page!=='shares')return;try{const s=await api('/api/shares');if(page!=='shares')return;state.real_bridge.shares=s;$('#shares-history').innerHTML=shareRows(s);bindShareHistory()}catch(e){clearInterval(workspacePoll);if($('#shares-error'))$('#shares-error').textContent=e.message}},5000);
 }

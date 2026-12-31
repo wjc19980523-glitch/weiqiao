@@ -1,4 +1,4 @@
-"""Tests for automatic summary & AI commentary on forwarded articles, Channels videos & MP4 videos."""
+"""Tests for automatic Neo-Brutalist image summary & commentary on forwarded articles, Channels & MP4 videos."""
 import hashlib
 import io
 import json
@@ -9,7 +9,9 @@ from unittest.mock import patch
 from PIL import Image
 
 from agent_wechat import normalize_native_message
-from share_review import _ArticleHTMLParser, fetch_article_text, ShareReview
+from integrations import Invalid
+from share_review import _ArticleHTMLParser, fetch_article_text
+from share_review_image import build_share_card, render_share_image
 from test_connections import test_dns
 import test_reporting as fixture
 
@@ -24,8 +26,10 @@ class ShareReviewTests(unittest.TestCase):
     callback = fixture.RealReportTests.callback
 
     def enable_shares(self, mode='auto', **overrides):
-        clock = patch('share_review.time.time', side_effect=lambda: self.clock)
-        clock.start(); self.addCleanup(clock.stop)
+        for mod in ('share_review', 'report_delivery'):
+            clock = patch(mod + '.time.time', side_effect=lambda: self.clock)
+            clock.start()
+            self.addCleanup(clock.stop)
         cfg = {
             'mode': mode,
             'articles': True,
@@ -96,7 +100,7 @@ class ShareReviewTests(unittest.TestCase):
         )
         self.assertEqual(vid['type'], 'video')
 
-    def test_article_auto_review_and_smart_skip(self):
+    def test_article_auto_renders_neobrutal_image_and_smart_skip(self):
         self.enable_shares('auto', cooldown_seconds=10)
         raw_article = {
             'id': 'native-art-1',
@@ -121,17 +125,81 @@ class ShareReviewTests(unittest.TestCase):
             self.bridge.shares._process_item(res['id'])
         self.tick()
         self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.requests[0]['kind'], 'chat')
-        self.callback(json.dumps({
+        req = self.requests[0]
+        self.assertEqual(req['kind'], 'chat')
+        self.assertEqual(req['result_contract']['max_text_length'], 8000)
+
+        card_reply = {
             'decision': 'reply',
             'reason': '高度相关AI Agent落地',
-            'text': '📌 内容摘要\n• 企业级 Agent 进入规模化部署阶段\n\n🤖 AI 视角点评\n这意味着工作流编排比单模型参数更关键。',
-        }, ensure_ascii=False))
+            'card': {
+                'eyebrow': 'AI AGENT / ENTERPRISE',
+                'title': '企业级 Agent 进入规模化实盘部署',
+                'lead': '多智能体协作正从技术演示走向**生产级业务闭环**，推理成本下降十倍成为关键推手。',
+                'sticker': '深度报告',
+                'hero_color': 'yellow',
+                'hero_chips': ['成本降 90%', '多智能体编排'],
+                'blocks': [
+                    {
+                        'type': 'quote',
+                        'accent': 'pink',
+                        'text': '未来的壁垒不再是单次对话质量，而是确定性护栏与工具链编排。',
+                        'author': '深度AI观察 · 年度调研',
+                    },
+                    {
+                        'type': 'stats',
+                        'items': [
+                            {'value': '10x', 'label': '推理成本降幅', 'color': 'yellow'},
+                            {'value': '68%', 'label': '受访企业已试点', 'color': 'green'},
+                        ],
+                    },
+                    {
+                        'type': 'points',
+                        'section_title': '核心要点提炼',
+                        'section_tag': 'KEY POINTS',
+                        'style': 'cards',
+                        'items': [
+                            {'badge': '01', 'color': 'yellow', 'title': '工作流编排优先', 'text': '相比盲目堆参数，**可验证的步骤拆解**带来更高准确率。'},
+                            {'badge': '02', 'color': 'blue', 'title': '权限与审计刚需', 'text': '涉及外部写操作时必须引入幂等回执与熔断机制（token=' + req['callback_token'] + '）。'},
+                        ],
+                    },
+                    {
+                        'type': 'callout',
+                        'color': 'blue',
+                        'label': 'CHENG 锐评',
+                        'title': '护栏决定上限',
+                        'text': '真正能进生产的 Agent 一定是**强约束架构**，这也是微桥坚持校验回执的原因。',
+                    },
+                ],
+            },
+        }
+        self.callback(json.dumps(card_reply, ensure_ascii=False))
         self.tick()
-        self.assertEqual(len(self.fake.sent), 1)
-        self.assertIn('内容摘要', self.fake.sent[0][3])
+
+        # Unified image delivery: no plain-text send, exactly 1 verified image upload & send
+        self.assertEqual(self.fake.sent, [])
+        self.assertEqual(len(self.report_uploads), 1)
+        self.assertEqual(len(self.report_sends), 1)
+        self.assertTrue(self.report_sends[0][3].startswith('share-'))
+        img_bytes = self.bridge.images.content(req['correlation_id'])
+        self.assertTrue(img_bytes.startswith(b'\xff\xd8'))
+        im = Image.open(io.BytesIO(img_bytes))
+        self.assertEqual(im.width, 1200)
+        self.assertLessEqual(im.height, 8192)
+
+        # Callback token inside nested card JSON must be redacted before persistence/rendering
+        saved_meta = (self.directory / 'report-images' / f"{req['correlation_id']}.json").read_text(encoding='utf-8')
+        self.assertNotIn(req['callback_token'], saved_meta)
+        self.assertIn('[已隐藏密钥]', saved_meta)
+
         snap = self.bridge.shares.snapshot()
         self.assertEqual(snap['history'][0]['state'], 'sent')
+        self.assertIsNotNone(snap['history'][0]['image'])
+        self.assertEqual(snap['history'][0]['image']['state'], 'sent')
+        out_msgs = self.db.rows("SELECT * FROM messages WHERE direction='out' AND correlation_id=?", (req['correlation_id'],))
+        self.assertEqual(len(out_msgs), 1)
+        self.assertEqual(out_msgs[0]['type'], 'image')
+        self.assertEqual(out_msgs[0]['text'], '[解读长图]')
 
         # Advance past cooldown and test smart skip on non-AI lifestyle article
         self.clock += 20
@@ -153,18 +221,21 @@ class ShareReviewTests(unittest.TestCase):
             self.bridge.shares._process_item(res2['id'])
         self.tick()
         self.assertEqual(len(self.requests), 2)
-        self.callback(json.dumps({'decision': 'skip', 'reason': '属于美食生活分享，与AI无关', 'text': ''}, ensure_ascii=False))
+        self.callback(json.dumps({'decision': 'skip', 'reason': '属于美食生活分享，与AI无关'}, ensure_ascii=False))
         self.tick()
-        # Still only 1 message sent to WeChat (the second was silently skipped)
-        self.assertEqual(len(self.fake.sent), 1)
+        self.assertEqual(len(self.report_sends), 1)
         snap2 = self.bridge.shares.snapshot()
         self.assertEqual(snap2['history'][0]['state'], 'skipped')
         self.assertIn('美食生活分享', snap2['history'][0]['detail'])
 
-    def test_channel_attaches_cover_image_and_authorizes_read_only(self):
+    def test_channel_draft_image_preview_and_manual_send_even_when_daily_report_disabled(self):
         self.enable_shares('draft')
+        # Disable daily report flag on the group; share review image sending only requires allow_reply
+        with self.db.tx() as c:
+            c.execute("UPDATE groups SET daily=0 WHERE id='wechat:100@chatroom'")
+
         buf = io.BytesIO()
-        Image.new('RGB', (120, 120), '#2563EB').save(buf, format='JPEG')
+        Image.new('RGB', (320, 180), '#2563EB').save(buf, format='JPEG')
         jpg = buf.getvalue()
         asset = {'id': 'asset-cover', 'kind': 'image', 'state': 'available', 'size': len(jpg),
                  'sha256': hashlib.sha256(jpg).hexdigest(), 'mime': 'image/jpeg', 'variant': 'thumbnail', 'job_id': '', 'retryable': False}
@@ -187,12 +258,118 @@ class ShareReviewTests(unittest.TestCase):
         req = self.requests[0]
         job_id = req['correlation_id']
         auth = 'Bearer ' + req['callback_token']
-        # Reading attached cover image succeeds, but output upload is denied for share_review
         data, mime = self.bridge.media.input_content(job_id, 0, auth)
         self.assertEqual(mime, 'image/jpeg')
-        self.assertTrue(data.startswith(b'\xff\xd8'))
         with self.assertRaises(PermissionError):
             self.bridge.media.receive_output(job_id, 0, jpg, 'image/jpeg', 'image', auth)
+
+        # Also verifies legacy plain-text reply fallback renders cleanly into Neo-Brutalist image draft!
+        self.callback(json.dumps({
+            'decision': 'reply',
+            'reason': '硬件创客与AI结合案例',
+            'text': '📌 内容摘要\n• 零基础借助 **AI 生成结构与控制代码** 完成仿生蝴蝶\n• 低成本开源硬件即可复现\n\n🤖 AI 视角点评\nAI 正在显著降低创客硬件的跨学科门槛。',
+        }, ensure_ascii=False))
+        self.tick()
+
+        self.assertEqual(self.report_sends, [])
+        snap = self.bridge.shares.snapshot()
+        self.assertEqual(snap['history'][0]['state'], 'image_draft')
+        self.assertEqual(snap['history'][0]['image']['state'], 'image_draft')
+
+        with self.assertRaises(Invalid):
+            self.bridge.images.send({'id': job_id, 'confirmed': False})
+        send_res = self.bridge.images.send({'id': job_id, 'confirmed': True})
+        self.assertEqual(send_res['state'], 'sent')
+        self.assertEqual(len(self.report_sends), 1)
+        # Idempotent second click never sends twice
+        dup = self.bridge.images.send({'id': job_id, 'confirmed': True})
+        self.assertTrue(dup['duplicate'])
+        self.assertEqual(len(self.report_sends), 1)
+
+    def test_video_keyframes_and_all_dynamic_block_types_render(self):
+        self.enable_shares('auto')
+        frames = []
+        for col in ('#1E293B', '#0F172A', '#312E81'):
+            b = io.BytesIO()
+            Image.new('RGB', (320, 180), col).save(b, format='JPEG')
+            frames.append(b.getvalue())
+        video_asset = {
+            'id': 'asset-vid-1', 'kind': 'video', 'state': 'available', 'size': 4096,
+            'sha256': 'a' * 64, 'mime': 'video/mp4', 'variant': 'original', 'job_id': '', 'retryable': False,
+        }
+        self.fake.media_assets = lambda mid, kind: [video_asset] if kind == 'video' else []
+        self.fake.file_content = lambda a: b'fake-mp4-bytes'
+
+        with patch('share_review.extract_video_media', return_value=(frames, b'', 165.0)):
+            res = self.svc.incoming(
+                {
+                    'account_id': 'wechat-pending', 'group_id': 'wechat:100@chatroom',
+                    'external_id': 'ext-vid-1', 'sender_id': 'wxid_user1', 'type': 'video',
+                    'text': '[视频]', 'mentioned': False, 'is_self': False,
+                    'origin': 'user', 'timestamp': '2026-11-15T12:10:00+08:00',
+                },
+                trusted_reference=True,
+                native_details={'id': 'native-vid-1'},
+            )
+            self.bridge.shares._process_item(res['id'])
+        self.tick()
+        req = self.requests[-1]
+        rich_card = {
+            'decision': 'reply',
+            'reason': '本地GUI Agent实测演示',
+            'card': {
+                'eyebrow': 'VIDEO BREAKDOWN',
+                'title': '本地 GUI Agent 跨软件自动剪片导表实测',
+                'lead': '仅靠一句指令驱动 **7B 本地视觉模型** 完成跨软件闭环。',
+                'sticker': '视频拆解',
+                'hero_color': 'blue',
+                'blocks': [
+                    {
+                        'type': 'steps',
+                        'section_title': '三步执行流程',
+                        'section_tag': 'WORKFLOW',
+                        'items': [
+                            {'code': 'STEP 01', 'title': '屏幕感知', 'desc': '实时截取窗口定位坐标'},
+                            {'code': 'STEP 02', 'title': '键鼠执行', 'desc': '原生派发点击与快捷键'},
+                            {'code': 'STEP 03', 'title': '弹窗纠偏', 'desc': '遇到重名提示自主改名'},
+                        ],
+                    },
+                    {
+                        'type': 'table',
+                        'section_title': '测试环境参数',
+                        'section_tag': 'SPECS',
+                        'rows': [['显卡显存', 'RTX 4060 · **6.4 GB**'], ['总耗时', '112 秒全自动完成']],
+                    },
+                    {
+                        'type': 'dual_cards',
+                        'section_title': '实测优缺点',
+                        'section_tag': 'PROS & CONS',
+                        'left': {'title': 'PROS · 亮点', 'items': ['**零 API 侵入**操控传统软件', '全本地隐私保护']},
+                        'right': {'title': 'CONS · 短板', 'items': ['执行期间抢占鼠标焦点', '高分屏偶发偏移']},
+                    },
+                    {
+                        'type': 'tags',
+                        'section_title': '技术关键词',
+                        'items': ['GUI Agent', '7B VLM', '本地部署', '桌面自动化'],
+                    },
+                    {
+                        'type': 'callout',
+                        'color': 'yellow',
+                        'label': 'CHENG 观影结论',
+                        'title': '无 API 软件的实用补位方案',
+                        'text': '面对无开放接口的传统客户端，视觉 Agent 已具备实用价值。',
+                    },
+                ],
+            },
+        }
+        self.callback(json.dumps(rich_card, ensure_ascii=False))
+        self.tick()
+
+        self.assertEqual(len(self.report_sends), 1)
+        meta_path = self.directory / 'report-images' / f"{req['correlation_id']}.json"
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        self.assertEqual(meta['blocks'][0]['type'], 'media_frames')
+        self.assertEqual(meta['blocks'][0]['frame_count'], 3)
 
 
 if __name__ == '__main__':

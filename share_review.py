@@ -31,8 +31,8 @@ DEFAULTS = {
     'cooldown_seconds': 30,
     'max_per_hour': 8,
     'requirements': (
-        '请先给出 2–4 个精炼核心要点作为摘要，再结合当前 AI 行业与技术趋势给出有深度的点评或可落地启发。'
-        '风格自然友好、适合微信群手机端阅读，总字数控制在 350–550 字；不要编造未提供的信息。'
+        '请根据文章或视频的实际体裁提炼最核心的事实、关键数据、技术逻辑或实操步骤，拒绝套用死板模板；'
+        '最后结合当前 AI 行业趋势给出有深度的锐评或可落地启发，不要编造未提供的信息。'
     ),
 }
 
@@ -381,9 +381,11 @@ class ShareReview:
         active_mode = p['mode'] if (supported and p['wxid'] == w['wxid'] and p['group_id'] == w['target']) else 'off'
         history = self.db.rows(
             '''SELECT s.message_id, s.kind, s.title, s.source_name, s.url, s.state, s.job_id, s.detail, s.created_at,
-                      j.response AS job_response
+                      j.response AS job_response,
+                      i.state AS image_state
                FROM share_review_items s
                LEFT JOIN real_bot_jobs j ON j.id = s.job_id
+               LEFT JOIN wechat_image_drafts i ON i.id = s.job_id
                ORDER BY s.created_epoch DESC LIMIT 30'''
         )
         for item in history:
@@ -395,6 +397,12 @@ class ShareReview:
                 except Exception:
                     reply_preview = str(item['job_response'])[:240]
             item['reply_preview'] = reply_preview[:300]
+            img_state = item.pop('image_state', None)
+            item['image'] = (
+                {'url': '/api/shares/image/' + item['job_id'], 'state': img_state}
+                if img_state and item.get('job_id')
+                else None
+            )
             item.pop('job_response', None)
         return {
             'supported': supported,
@@ -534,7 +542,31 @@ class ShareReview:
             log(c, 'share_review.detected', f'message={mid}; kind={kind}')
 
     @staticmethod
-    def parse_result(text):
+    def _preview_from_card(card):
+        if not isinstance(card, dict):
+            return ''
+        parts = []
+        title = str(card.get('title') or '').strip()
+        lead = str(card.get('lead') or '').replace('**', '').strip()
+        if title:
+            parts.append(title)
+        if lead:
+            parts.append(lead)
+        for blk in (card.get('blocks') or [])[:3]:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get('type')
+            if btype == 'callout' and blk.get('text'):
+                parts.append(str(blk['text']).replace('**', '').strip())
+            elif btype == 'points':
+                for pt in (blk.get('items') or [])[:2]:
+                    if isinstance(pt, dict) and (pt.get('title') or pt.get('text')):
+                        t = f"{pt.get('title')}: {pt.get('text')}" if pt.get('title') and pt.get('text') else (pt.get('title') or pt.get('text'))
+                        parts.append(str(t).replace('**', '').strip())
+        return ' ｜ '.join(p for p in parts if p)[:600]
+
+    @classmethod
+    def parse_result(cls, text):
         raw = (text or '').strip()
         cleaned = raw
         if cleaned.startswith('```json') and cleaned.endswith('```'):
@@ -546,10 +578,18 @@ class ShareReview:
             if isinstance(d, dict) and d.get('decision') in ('reply', 'skip'):
                 decision = d['decision']
                 reason = str(d.get('reason') or '').strip()[:240]
+                card = d.get('card') if isinstance(d.get('card'), dict) else None
                 body = str(d.get('text') or '').strip()[:1900]
-                if decision == 'reply' and not body:
-                    return {'decision': 'skip', 'reason': reason or '内容为空，跳过发送', 'text': ''}
-                return {'decision': decision, 'reason': reason, 'text': body if decision == 'reply' else ''}
+                if decision == 'reply':
+                    preview = cls._preview_from_card(card) if card else ''
+                    effective_text = body or preview
+                    if not effective_text and not (card and card.get('blocks')):
+                        return {'decision': 'skip', 'reason': reason or '内容为空，跳过发送', 'text': ''}
+                    res = {'decision': 'reply', 'reason': reason, 'text': effective_text[:1900]}
+                    if card:
+                        res['card'] = card
+                    return res
+                return {'decision': 'skip', 'reason': reason, 'text': ''}
         except (ValueError, TypeError):
             pass
         if raw.upper() in ('SKIP', '[SKIP]') or raw in ('跳过', '无关内容，跳过'):
@@ -572,14 +612,18 @@ class ShareReview:
             '''SELECT s.message_id, s.state AS item_state, j.state AS job_state, j.detail AS job_detail, j.response
                FROM share_review_items s
                JOIN real_bot_jobs j ON j.id = s.job_id
-               WHERE s.state IN ('queued', 'waiting')'''
+               WHERE s.state IN ('queued', 'waiting', 'received', 'image_draft', 'uploading', 'submitting', 'image_sending')'''
         )
         if not rows:
             return
         with self.db.tx() as c:
             for r in rows:
                 js = r['job_state']
-                if js in ('sent', 'draft', 'skipped', 'failed', 'cancelled', 'uncertain', 'expired'):
+                mapped = 'failed' if js == 'expired' else js
+                if mapped in (
+                    'sent', 'draft', 'image_draft', 'uploading', 'submitting', 'image_sending',
+                    'skipped', 'failed', 'cancelled', 'uncertain',
+                ) and r['item_state'] != mapped:
                     detail = r['job_detail']
                     if js == 'skipped' and r['response']:
                         try:
@@ -590,11 +634,11 @@ class ShareReview:
                             pass
                     c.execute(
                         'UPDATE share_review_items SET state=?, detail=? WHERE message_id=?',
-                        ('failed' if js == 'expired' else js, detail, r['message_id']),
+                        (mapped, detail, r['message_id']),
                     )
                 elif js == 'waiting' and r['item_state'] == 'queued':
                     c.execute(
-                        "UPDATE share_review_items SET state='waiting', detail='已提交 Cheng，等待摘要与点评' WHERE message_id=?",
+                        "UPDATE share_review_items SET state='waiting', detail='已提交 Cheng，等待提炼与排版' WHERE message_id=?",
                         (r['message_id'],),
                     )
 
@@ -657,15 +701,16 @@ class ShareReview:
         # Cooldown & hourly rate limit check (only before starting a new item)
         if item['state'] == 'pending':
             now_ts = time.time()
+            active_states = "('queued','waiting','received','image_draft','uploading','submitting','image_sending','sent','draft')"
             recent_hour = self.db.rows(
-                "SELECT count(*) AS n FROM share_review_items WHERE state IN ('queued','waiting','sent','draft') AND created_epoch>?",
+                f"SELECT count(*) AS n FROM share_review_items WHERE state IN {active_states} AND created_epoch>?",
                 (now_ts - 3600,),
             )[0]['n']
             if recent_hour >= p['max_per_hour']:
                 self._update_item(mid, state='skipped', detail=f'已达到本群每小时 {p["max_per_hour"]} 条点评上限，本次跳过')
                 return
             last_sent = self.db.rows(
-                "SELECT max(created_epoch) AS ts FROM share_review_items WHERE message_id<>? AND state IN ('queued','waiting','sent','draft')",
+                f"SELECT max(created_epoch) AS ts FROM share_review_items WHERE message_id<>? AND state IN {active_states}",
                 (mid,),
             )[0]['ts']
             if last_sent and now_ts - last_sent < p['cooldown_seconds']:
@@ -749,26 +794,34 @@ class ShareReview:
             if not frames and not audio_bytes:
                 self._update_item(mid, state='failed', detail='未能从视频中提取到关键帧或音轨')
                 return
+            if duration >= 6.0:
+                frame_stamps = [duration * 0.15, duration * 0.50, duration * 0.85]
+            elif duration >= 2.0:
+                frame_stamps = [duration * 0.2, duration * 0.75]
+            else:
+                frame_stamps = [0.2]
             for f_idx, frame_jpg in enumerate(frames[:3]):
                 blob = self.b.media.bytes.put(frame_jpg, 'image/jpeg', 'image')
-                attachments.append((blob, f'群短视频关键帧 {f_idx + 1}/{min(3, len(frames))}（总时长约 {int(duration)} 秒）'))
+                ts_sec = int(frame_stamps[f_idx]) if f_idx < len(frame_stamps) else 0
+                ts_tag = f'{ts_sec // 60:02d}:{ts_sec % 60:02d}'
+                attachments.append((blob, f'群短视频关键帧 {f_idx + 1}/{min(3, len(frames))} [{ts_tag}]（总时长约 {int(duration)} 秒）'))
             if audio_bytes:
                 blob = self.b.media.bytes.put(audio_bytes, 'audio/mpeg', 'voice')
                 attachments.append((blob, f'群短视频音轨（前 {min(55, int(duration) or 55)} 秒）'))
             fetch_note = f'已从群内短视频（约 {int(duration)} 秒）抽取 {len(frames[:3])} 张关键帧和' + ('音轨，请看图并听音后总结点评。' if audio_bytes else '无音轨，请看关键帧总结点评。')
 
-        # Build structured Bot job
+        # Build structured Bot job (Neo-Brutalist dynamic block image card output)
         job_id = str(uuid.uuid4())
         kind_cn = {'article': '公众号文章/网页链接', 'channel': '微信视频号卡片', 'video': '群内短视频'}[kind]
         filter_rule = (
             '【智能筛选规则】先判断内容是否与 AI、人工智能、大模型、科技产品、软件开发、商业模式、创业或职场效率相关。'
-            '如果明显属于纯生活琐事、美食娱乐、八卦、情感鸡汤或无关广告，必须返回 {"decision":"skip","reason":"简短原因","text":""}，保持沉默不发到群里。'
+            '如果明显属于纯生活琐事、美食娱乐、八卦、情感鸡汤或无关广告，必须返回 {"decision":"skip","reason":"简短原因"}，保持沉默不发到群里。'
             if p['ai_only']
             else '无论主题如何，都尽量提炼核心内容并结合当下 AI 视角给出有启发性的点评，返回 decision="reply"。'
         )
         payload = {
-            'schema': 'share_review_v1',
-            'question': f'请分析群友转发的{kind_cn}「{item["title"][:60]}」，按 instructions 中的智能筛选规则与 JSON 格式给出摘要和 AI 视角点评。',
+            'schema': 'share_review_v2',
+            'question': f'请分析群友转发的{kind_cn}「{item["title"][:60]}」，按 instructions 中的动态积木 JSON 规范输出总结卡片数据（平台将直接渲染为新粗野主义信息长图发到群里）。',
             'share_type': kind,
             'share_type_label': kind_cn,
             'group_name': w.get('expected_group', ''),
@@ -784,11 +837,20 @@ class ShareReview:
             'instructions': (
                 f'群友刚刚转发了一条【{kind_cn}】。请根据 item 中的资料'
                 + ('以及 attachments 中的视频关键帧/音轨/封面图（用本次 callback_token 下载查看）' if attachments else '')
-                + '完成分析。\n'
+                + '完成分析，输出结构化 JSON 供平台渲染为「新粗野主义」总结长图。\n'
                 + filter_rule + '\n'
-                + '【输出格式要求】严格只返回一个 JSON 对象：{"decision":"reply"或"skip","reason":"简短判断理由","text":"发到群里的内容，skip时留空"}。\n'
-                + '当 decision="reply" 时，text 建议按以下清晰结构输出（总字数 350–550 字，不要输出 Markdown 表格或多余客套）：\n'
-                + '📌 内容摘要\n• 要点1\n• 要点2\n• 要点3\n\n🤖 AI 视角点评\n结合当前 AI 发展趋势、技术落地或商业机会给出 1–2 段有见地的点评。'
+                + '【非固定模板·动态积木规则】不要死板套用同一套目录！请根据这篇内容的真实体裁，从下方积木池里自由挑选最契合的 2–5 个积木组合成 blocks（无对应信息时绝不硬凑；视频类无需你输出图片块，平台会自动嵌入抽帧画面）：\n'
+                + '1. quote（有高价值原话金句/人物发声时用）：{"type":"quote","accent":"pink","text":"原话金句","author":"发言人·头衔"}\n'
+                + '2. stats（有关键量化指标/跑分/规模数字时用，1-3项）：{"type":"stats","items":[{"value":"25万+","label":"指标说明","color":"yellow"}]}\n'
+                + '3. points（核心事实/论点提炼，style 可选 "cards" 分卡或 "stacked" 紧凑分隔）：{"type":"points","section_title":"核心要点提炼","section_tag":"KEY POINTS","style":"cards","items":[{"badge":"01","color":"yellow","title":"精炼小标题","text":"展开说明，可用 **重点词** 做荧光高亮"}]}\n'
+                + '4. table（多维度对比/技术清单/活动时间地点要素时用）：{"type":"table","section_title":"关键信息清单","section_tag":"DETAILS","key_color":"yellow","rows":[["维度","具体内容，支持 **重点高亮**"]]}\n'
+                + '5. steps（实操教程/视频演示步骤/演进脉络时用，2-4步）：{"type":"steps","section_title":"核心流程拆解","section_tag":"WORKFLOW","items":[{"code":"STEP 01","color":"yellow","title":"步骤标题","desc":"简短说明"}]}\n'
+                + '6. dual_cards（亮点vs短板/正反观点/新旧方案对比时用）：{"type":"dual_cards","section_title":"亮点 vs 边界","section_tag":"PROS & CONS","left":{"title":"PROS · 优势亮点","color":"green","items":["要点1"]},"right":{"title":"CONS · 局限边界","color":"pink","items":["要点1"]}}\n'
+                + '7. tags（涉及技术栈/工具清单/核心概念词时用）：{"type":"tags","section_title":"涉及工具与关键词","section_tag":"TAGS","items":["标签1","标签2"]}\n'
+                + '8. callout（风险提示/省流结论/结尾必带的 CHENG 锐评）：{"type":"callout","color":"blue","label":"CHENG 锐评","title":"一针见血的判断标题","text":"结合当前 AI 行业趋势与落地启发给出有见地的点评，支持 **关键结论** 高亮"}\n'
+                + '颜色名仅限：yellow / pink / green / blue / orange / white。请善用 **关键词** 标记核心结论（渲染器会自动画上高对比平涂荧光底块），不要使用 Emoji。\n'
+                + '【严格输出格式】只返回一个合法 JSON 对象（不要包裹多余解释）：\n'
+                + '{"decision":"reply","reason":"相关判断理由","card":{"eyebrow":"简短英文分类如 AI AGENT / INDUSTRY","title":"直击重点的主标题（22字内）","lead":"一句话核心导语（支持 **重点词** 高亮，90字内）","sticker":"右上角斜贴纸2-4字（如 深度拆解/行业风向/视频拆解/实测干货/安全预警）","hero_color":"yellow或white或blue或green","hero_chips":["可选短标签1","可选短标签2"],"blocks":[...按内容自由组合的积木...]}}'
             ),
         }
 

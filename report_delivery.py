@@ -25,9 +25,57 @@ class ReportImages:
     def _state(self,c,identity,state,detail):
         c.execute('UPDATE wechat_image_drafts SET state=?,detail=? WHERE id=?',(state,detail,identity))
         c.execute('UPDATE real_bot_jobs SET state=?,detail=? WHERE id=?',(state,detail,identity))
+        c.execute('UPDATE share_review_items SET state=?,detail=? WHERE job_id=?',(state,detail,identity))
         log(c,'report.image','job='+identity+'; state='+state)
 
+    def prepare_share(self,job):
+        if self.db.rows('SELECT id FROM wechat_image_drafts WHERE id=?',(job['id'],)):return
+        from share_review_image import build_share_card, render_share_image
+        items=self.db.rows('SELECT * FROM share_review_items WHERE job_id=?',(job['id'],))
+        if items:
+            item_meta=dict(items[0])
+        else:
+            ctx=json.loads(job['context'] or '{}')
+            raw_item=ctx.get('item') or {}
+            item_meta={
+                'kind':ctx.get('share_type','article'),
+                'title':raw_item.get('title',''),
+                'source_name':raw_item.get('source_name',''),
+                'created_at':job['created_at'],
+            }
+        media_frames=[]
+        for row in self.db.rows('SELECT blob,notice FROM chat_media_inputs WHERE job_id=? ORDER BY slot',(job['id'],)):
+            try:
+                blob_info=json.loads(row['blob'])
+                if blob_info.get('kind')!='image':continue
+                raw_bytes=self.b.media.bytes.read(blob_info)
+                m=re.search(r'\[(\d{2}:\d{2})\]',row['notice'] or '')
+                ts_label=m.group(1) if m else (f'FRAME 0{len(media_frames)+1}' if item_meta.get('kind')=='video' else '')
+                media_frames.append((ts_label,raw_bytes))
+            except Exception:
+                continue
+        try:
+            parsed=self.b.shares.parse_result(job['response'])
+            card_doc=build_share_card(parsed,item_meta,media_frames=media_frames)
+            info=render_share_image(self.b.data_dir,job['id'],card_doc)
+        except Exception:
+            with self.db.tx() as c:
+                fail_msg='解读长图生成失败，未上传或发送；不退回文字发送'
+                c.execute("UPDATE real_bot_jobs SET state='failed',detail=? WHERE id=?",(fail_msg,job['id']))
+                c.execute("UPDATE share_review_items SET state='failed',detail=? WHERE job_id=?",(fail_msg,job['id']))
+                log(c,'share_review.render_failed','job='+job['id'],'ERROR')
+            return
+        with self.db.tx() as c:
+            c.execute('INSERT INTO wechat_image_drafts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (job['id'],job['wxid'],job['group_id'],info['name'],info['sha256'],'image_draft','','','',
+                 '解读长图草稿，尚未发送',now(),time.time()+1800))
+            self._state(c,job['id'],'image_draft','解读长图已生成，可预览原图')
+        if job['mode']=='auto':
+            self.send({'id':job['id'],'confirmed':True})
+
     def prepare(self,job):
+        if job['kind']=='share_review':
+            return self.prepare_share(job)
         if self.db.rows('SELECT id FROM wechat_image_drafts WHERE id=?',(job['id'],)):return
         r=self.db.rows('SELECT * FROM real_report_runs WHERE id=?',(job['id'],))[0]
         meta=json.loads(job['context'])['coverage']
@@ -89,22 +137,30 @@ class ReportImages:
             image=rows[0]
             if image['state']!='image_draft':return {'duplicate':True,'state':image['state']}
             job=self.db.rows('SELECT * FROM real_bot_jobs WHERE id=?',(identity,))[0]
+            is_share=job['kind']=='share_review'
             if job['kind']=='report_daily' and not b.reports.profile()['daily_send']:
                 raise Invalid('本群日报发送已关闭；仅保留本地图片供预览和周报汇总')
-            group=self.db.rows('SELECT enabled,daily FROM groups WHERE id=?',('wechat:'+image['group_id'],))
-            if (not b.reports.valid(job) or not b.wechat.snapshot()['connected'] or not group
-                    or not group[0]['enabled'] or not group[0]['daily']):raise Invalid('账号、群或报告授权已变化；图片未发送')
+            group=self.db.rows('SELECT enabled,allow_reply,daily FROM groups WHERE id=?',('wechat:'+image['group_id'],))
+            if is_share:
+                authorized=(b.shares.valid(job) and b.wechat.snapshot()['connected']
+                            and group and group[0]['enabled'] and group[0]['allow_reply'])
+                if not authorized:
+                    raise Invalid('账号、群或文章视频点评授权已变化；图片未发送')
+            else:
+                if (not b.reports.valid(job) or not b.wechat.snapshot()['connected'] or not group
+                        or not group[0]['enabled'] or not group[0]['daily']):raise Invalid('账号、群或报告授权已变化；图片未发送')
             if image['deadline']<time.time():raise Invalid('图片草稿超过 30 分钟；保留供下载，不自动重发')
             if not all(callable(getattr(b.wechat.adapter,k,None)) for k in ('upload_image','start_image','image_job')):
                 raise Invalid('当前微信适配器尚不支持图片上传与核验发送')
             data=self.content(identity)
-            with self.db.tx() as c:self._state(c,identity,'uploading','正在上传本地生成的报告图片')
+            with self.db.tx() as c:self._state(c,identity,'uploading','正在上传本地生成的解读长图' if is_share else '正在上传本地生成的报告图片')
             try:
                 source=b.wechat.adapter.upload_image(data)
                 with self.db.tx() as c:
                     c.execute('UPDATE wechat_image_drafts SET source_id=? WHERE id=?',(source,identity))
                     self._state(c,identity,'submitting','正在向所属已确认群提交原图，最多一次')
-                receipt=b.wechat.adapter.start_image(image['wxid'],image['group_id'],source,'report-'+identity)
+                key_prefix='share-' if is_share else 'report-'
+                receipt=b.wechat.adapter.start_image(image['wxid'],image['group_id'],source,key_prefix+identity)
                 with self.db.tx() as c:
                     c.execute('UPDATE wechat_image_drafts SET native_job=? WHERE id=?',(receipt['id'],identity))
                     self._state(c,identity,'image_sending','图片任务已提交；等待微信核验回执')
@@ -122,12 +178,16 @@ class ReportImages:
                 from agent_wechat import AgentWeChatAdapter
                 AgentWeChatAdapter.validate_image_job(receipt,image['source_id'],image['group_id'],image['native_job'])
                 c.execute('UPDATE wechat_image_drafts SET external_id=? WHERE id=?',(receipt['serverMessageId'],identity))
-                self._state(c,identity,'sent','微信已接受原图，上传核验通过；不代表群成员已阅读')
                 kind=c.execute('SELECT kind FROM real_bot_jobs WHERE id=?',(identity,)).fetchone()[0]
+                sent_detail=('解读长图已发送，微信上传核验通过；不代表群成员已阅读'
+                             if kind=='share_review'
+                             else '微信已接受原图，上传核验通过；不代表群成员已阅读')
+                self._state(c,identity,'sent',sent_detail)
+                msg_placeholder={'report_daily':'[日报图片]','report_weekly':'[周报图片]','share_review':'[解读长图]'}.get(kind,'[报告图片]')
                 c.execute('''INSERT OR IGNORE INTO messages(external_id,account_id,group_id,sender_id,type,text,
                     mentioned,is_self,origin,direction,status,timestamp,received_at,correlation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (receipt['serverMessageId'],ACCOUNT,'wechat:'+image['group_id'],image['wxid'],'image',
-                     '[日报图片]' if kind=='report_daily' else '[周报图片]',0,1,'bot','out','sent',now(),now(),identity))
+                     msg_placeholder,0,1,'bot','out','sent',now(),now(),identity))
             elif receipt['state'] in ('failed','unsupported','cancelled','expired','needs_review'):
                 self._state(c,identity,'uncertain' if receipt['state']=='needs_review' else 'failed','图片任务未确认成功；不会自动重新发送')
 

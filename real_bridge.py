@@ -256,9 +256,11 @@ class RealBotBridge:
                 body=json.dumps(decision,ensure_ascii=False,sort_keys=True)
             elif row['kind']=='share_review':
                 decision=self.shares.parse_result(body)
-                for secret in (token,bot_token(self.data_dir)):
-                    if secret:decision['text']=decision['text'].replace(secret,'[已隐藏密钥]')
                 body=json.dumps(decision,ensure_ascii=False,sort_keys=True)
+                for secret in (token,bot_token(self.data_dir)):
+                    if secret:
+                        body=body.replace(secret,'[已隐藏密钥]')
+                        body=body.replace(json.dumps(secret,ensure_ascii=False)[1:-1],'[已隐藏密钥]')
             if row['response'] is not None:
                 if row['response']!=body: raise Invalid('同一任务的结果内容冲突')
                 return {'duplicate':True}
@@ -364,7 +366,7 @@ class RealBotBridge:
         request={'schema_version':'1','kind':'report_daily' if job['kind']=='report_private_daily' else 'chat' if job['kind'] in ('schedule_reply',PRIVATE_TODOS,'share_review') else job['kind'],'correlation_id':job['id'],'idempotency_key':job['id'],
                  'account_id':job['wxid'],'group_id':job['group_id'],
                  'text':source['text'],'callback_url':callback,'callback_token':token,
-                 'result_contract':result_contract(token,MAX_REPLY if job['kind']=='chat' else 8000 if job['kind'] in ('report_daily','report_weekly','report_private_daily',PRIVATE_TODOS) else 4000 if job['kind']=='share_review' else 2000)}
+                 'result_contract':result_contract(token,MAX_REPLY if job['kind']=='chat' else 8000 if job['kind'] in ('report_daily','report_weekly','report_private_daily',PRIVATE_TODOS,'share_review') else 2000)}
         scheduled=self.db.rows('SELECT x.planned,r.code FROM reminder_runs x JOIN reminders r ON r.id=x.reminder_id WHERE x.job_id=?',(job['id'],))
         if scheduled:
             request['scheduled_execution']={**scheduled[0],'instructions':'The saved task is due now. Execute text/question now, then return the result once. The local platform handles future occurrences; do not create or wait on another timer.'}
@@ -426,12 +428,10 @@ class RealBotBridge:
         if job['kind']=='report_private_daily':
             self.personal.prepare(job)
             return
-        if job['kind'] in ('report_daily','report_weekly'):
+        if job['kind'] in ('report_daily','report_weekly','share_review'):
             self.images.prepare(job)
             return
-        reply=(self.feedback.parse_result(job['response'])['text'] if job['kind']=='feedback'
-               else self.shares.parse_result(job['response'])['text'] if job['kind']=='share_review'
-               else job['response'])
+        reply=self.feedback.parse_result(job['response'])['text'] if job['kind']=='feedback' else job['response']
         if job['kind']=='chat':
             self.chat_delivery.deliver(job,reply)
             self.media.delivery.after_text(job)
