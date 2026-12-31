@@ -41,7 +41,7 @@ DEFAULTS = {
 MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_ARTICLE_CHARS = 8000
 MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_VIDEO_BYTES = 25 * 1024 * 1024
+MAX_VIDEO_BYTES = 60 * 1024 * 1024
 USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
@@ -1010,63 +1010,78 @@ class ShareReview:
             except Exception:
                 self._update_item(mid, state='failed', detail='无法获取视频媒体列表')
                 return
-            candidates = [a for a in assets if a['variant'] != 'encoded'] or assets
-            if not candidates:
-                self._update_item(mid, state='failed', detail='微信未提供可下载的视频副本')
-                return
-            best = candidates[0]
-            if best['state'] != 'available':
-                if time.time() - started > 90:
-                    self._update_item(mid, state='failed', detail='视频下载超过 90 秒超时，已跳过')
-                    return
-                if best['state'] in ('expired', 'unsupported'):
-                    self._update_item(mid, state='failed', detail='视频已过期或不支持下载')
-                    return
-                if best['state'] == 'failed':
-                    if item['retried'] or not best['job_id'] or not best['retryable']:
-                        self._update_item(mid, state='failed', detail='微信视频下载失败')
-                        return
-                    self._update_item(mid, retried=1, detail='正在重试视频下载')
+            # Separate actual MP4 video variants from WeChat's JPEG video-thumbnail asset
+            thumb_asset = next((a for a in assets if a['variant'] == 'thumbnail' and a['state'] == 'available'), None)
+            mp4_assets = [a for a in assets if a['variant'] != 'thumbnail']
+            variant_rank = {'normal': 0, 'standard': 1, 'original': 2, 'encoded': 3}
+            mp4_assets.sort(key=lambda a: (0 if a['state'] == 'available' else 1, variant_rank.get(a['variant'], 9)))
+            # Filter out permanently dead variants when another downloadable MP4 variant exists
+            viable_mp4 = [
+                a for a in mp4_assets
+                if a['state'] in ('available', 'pending') or (a['state'] == 'failed' and a['retryable'] and not item['retried'])
+            ]
+            if not viable_mp4:
+                if thumb_asset:
                     try:
-                        self.b.wechat.adapter.retry_download(best['job_id'], best['id'])
+                        raw_thumb = self.b.wechat.adapter.file_content(thumb_asset)
+                        norm_thumb = normalize_incoming_media(raw_thumb, thumb_asset['mime'] or 'image/jpeg', 'image')
+                        blob = self.b.media.bytes.put(norm_thumb, thumb_asset['mime'] or 'image/jpeg', 'image')
+                        attachments.append((blob, '群短视频首帧缩略图'))
+                        fetch_note = '微信客户端未开放该大体积视频原流下载，仅提供视频首帧画面；请基于首帧画面与标题谨慎判断，若信息不足或属于无关娱乐动画请按规则 skip，勿编造未看到的后续画面。'
                     except Exception:
-                        pass
+                        self._update_item(mid, state='failed', detail='微信拒绝下载该群视频流，且首帧读取失败')
+                        return
+                else:
+                    self._update_item(mid, state='failed', detail='微信未提供可下载的视频流（可能原片过大或已过期）')
                     return
-                if not item['dl_job_id']:
-                    self._update_item(mid, state='downloading', started_prepare=started, asset_id=best['id'], dl_job_id='pending', detail='正在向微信请求下载视频')
-                    try:
-                        dl = self.b.wechat.adapter.download_media(item['native_id'], best)
-                        self._update_item(mid, dl_job_id=dl['id'])
-                    except Exception as err:
-                        self._update_item(mid, state='failed', detail='发起视频下载失败：' + str(err)[:120])
-                time.sleep(2.0)
-                return
-
-            self._update_item(mid, state='preparing', detail='正在用 ffmpeg 抽取视频关键帧与音轨')
-            try:
-                mp4_bytes = self.b.wechat.adapter.file_content(best)
-            except Exception as err:
-                self._update_item(mid, state='failed', detail='读取视频文件失败：' + str(err)[:120])
-                return
-            frames, audio_bytes, duration = extract_video_media(mp4_bytes)
-            if not frames and not audio_bytes:
-                self._update_item(mid, state='failed', detail='未能从视频中提取到关键帧或音轨')
-                return
-            if duration >= 6.0:
-                frame_stamps = [duration * 0.15, duration * 0.50, duration * 0.85]
-            elif duration >= 2.0:
-                frame_stamps = [duration * 0.2, duration * 0.75]
             else:
-                frame_stamps = [0.2]
-            for f_idx, frame_jpg in enumerate(frames[:3]):
-                blob = self.b.media.bytes.put(frame_jpg, 'image/jpeg', 'image')
-                ts_sec = int(frame_stamps[f_idx]) if f_idx < len(frame_stamps) else 0
-                ts_tag = f'{ts_sec // 60:02d}:{ts_sec % 60:02d}'
-                attachments.append((blob, f'群短视频关键帧 {f_idx + 1}/{min(3, len(frames))} [{ts_tag}]（总时长约 {int(duration)} 秒）'))
-            if audio_bytes:
-                blob = self.b.media.bytes.put(audio_bytes, 'audio/mpeg', 'voice')
-                attachments.append((blob, f'群短视频音轨（前 {min(55, int(duration) or 55)} 秒）'))
-            fetch_note = f'已从群内短视频（约 {int(duration)} 秒）抽取 {len(frames[:3])} 张关键帧和' + ('音轨，请看图并听音后总结点评。' if audio_bytes else '无音轨，请看关键帧总结点评。')
+                best = viable_mp4[0]
+                if best['state'] != 'available':
+                    if time.time() - started > 90:
+                        self._update_item(mid, state='failed', detail='视频下载超过 90 秒超时，已跳过')
+                        return
+                    if best['state'] == 'failed':
+                        self._update_item(mid, retried=1, detail='正在重试视频下载')
+                        try:
+                            self.b.wechat.adapter.retry_download(best['job_id'], best['id'])
+                        except Exception:
+                            pass
+                        return
+                    if item['asset_id'] != best['id'] or not item['dl_job_id']:
+                        self._update_item(mid, state='downloading', started_prepare=started, asset_id=best['id'], dl_job_id='pending', detail='正在向微信请求下载视频')
+                        try:
+                            dl = self.b.wechat.adapter.download_media(item['native_id'], best)
+                            self._update_item(mid, dl_job_id=dl['id'])
+                        except Exception as err:
+                            self._update_item(mid, state='failed', detail='发起视频下载失败：' + str(err)[:120])
+                    time.sleep(2.0)
+                    return
+
+                self._update_item(mid, state='preparing', detail='正在用 ffmpeg 抽取视频关键帧与音轨')
+                try:
+                    mp4_bytes = self.b.wechat.adapter.file_content(best)
+                except Exception as err:
+                    self._update_item(mid, state='failed', detail='读取视频文件失败：' + str(err)[:120])
+                    return
+                frames, audio_bytes, duration = extract_video_media(mp4_bytes)
+                if not frames and not audio_bytes:
+                    self._update_item(mid, state='failed', detail='未能从视频中提取到关键帧或音轨')
+                    return
+                if duration >= 6.0:
+                    frame_stamps = [duration * 0.15, duration * 0.50, duration * 0.85]
+                elif duration >= 2.0:
+                    frame_stamps = [duration * 0.2, duration * 0.75]
+                else:
+                    frame_stamps = [0.2]
+                for f_idx, frame_jpg in enumerate(frames[:3]):
+                    blob = self.b.media.bytes.put(frame_jpg, 'image/jpeg', 'image')
+                    ts_sec = int(frame_stamps[f_idx]) if f_idx < len(frame_stamps) else 0
+                    ts_tag = f'{ts_sec // 60:02d}:{ts_sec % 60:02d}'
+                    attachments.append((blob, f'群短视频关键帧 {f_idx + 1}/{min(3, len(frames))} [{ts_tag}]（总时长约 {int(duration)} 秒）'))
+                if audio_bytes:
+                    blob = self.b.media.bytes.put(audio_bytes, 'audio/mpeg', 'voice')
+                    attachments.append((blob, f'群短视频音轨（前 {min(55, int(duration) or 55)} 秒）'))
+                fetch_note = f'已从群内短视频（约 {int(duration)} 秒）抽取 {len(frames[:3])} 张关键帧和' + ('音轨，请看图并听音后总结点评。' if audio_bytes else '无音轨，请看关键帧总结点评。')
 
         # Build structured Bot job (Neo-Brutalist dynamic block image card output)
         job_id = str(uuid.uuid4())

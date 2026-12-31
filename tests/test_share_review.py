@@ -493,6 +493,56 @@ class ShareReviewTests(unittest.TestCase):
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
         self.assertTrue(all(b['type'] != 'media_frames' for b in meta['blocks']))
 
+    def test_oversize_original_video_does_not_block_normal_or_thumbnail_fallback(self):
+        from agent_wechat import AgentWeChatAdapter, NATIVE_ACCOUNT, PREFIX
+        ad = AgentWeChatAdapter(data_dir=self.directory)
+        thumb_buf = io.BytesIO()
+        Image.new('RGB', (320, 180), '#0EA5E9').save(thumb_buf, format='JPEG')
+        thumb_jpg = thumb_buf.getvalue()
+        raw_items = {
+            'items': [
+                {
+                    'accountId': NATIVE_ACCOUNT, 'messageId': 'm-vid-big', 'id': 'asset-norm',
+                    'kind': 'video', 'variant': 'normal', 'state': 'failed', 'retryable': False,
+                    'advertisedByteLength': 23044895, 'jobId': 'j1',
+                },
+                {
+                    'accountId': NATIVE_ACCOUNT, 'messageId': 'm-vid-big', 'id': 'asset-orig',
+                    'kind': 'video', 'variant': 'original', 'state': 'pending', 'retryable': True,
+                    'advertisedByteLength': 102538442,  # 97.8 MiB oversize raw variant
+                },
+                {
+                    'accountId': NATIVE_ACCOUNT, 'messageId': 'm-vid-big', 'id': 'asset-thumb',
+                    'kind': 'video', 'variant': 'thumbnail', 'state': 'available', 'retryable': False,
+                    'byteLength': len(thumb_jpg), 'sha256': hashlib.sha256(thumb_jpg).hexdigest(),
+                    'contentType': 'image/jpeg',
+                },
+            ],
+        }
+        with patch.object(ad, 'request', return_value=raw_items):
+            filtered = ad.media_assets('m-vid-big', 'video')
+        self.assertEqual([a['id'] for a in filtered], ['asset-norm', 'asset-thumb'])
+
+        # When normal MP4 is rejected by WeChat CDN and original is >60MB, ShareReview gracefully falls back to thumbnail
+        self.enable_shares('auto')
+        self.fake.media_assets = lambda mid, kind: filtered if kind == 'video' else []
+        self.fake.file_content = lambda a: thumb_jpg
+        res = self.svc.incoming(
+            {
+                'account_id': 'wechat-pending', 'group_id': 'wechat:100@chatroom',
+                'external_id': 'ext-vid-big', 'sender_id': 'wxid_user1', 'type': 'video',
+                'text': '[视频]', 'mentioned': False, 'is_self': False,
+                'origin': 'user', 'timestamp': '2026-11-15T12:50:00+08:00',
+            },
+            trusted_reference=True,
+            native_details={'id': 'm-vid-big'},
+        )
+        self.bridge.shares._process_item(res['id'])
+        self.tick()
+        req = self.requests[-1]
+        self.assertEqual(len(req['attachments']), 1)
+        self.assertIn('首帧缩略图', req['attachments'][0]['notice'])
+
 
 if __name__ == '__main__':
     unittest.main()

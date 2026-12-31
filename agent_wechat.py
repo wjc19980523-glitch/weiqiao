@@ -215,7 +215,7 @@ class AgentWeChatAdapter:
         try:
             connection.request(method, path, payload, headers)
             response = connection.getresponse()
-            limit=25*1024*1024 if raw=='file' else MAX_RESPONSE
+            limit=60*1024*1024 if raw=='file' else MAX_RESPONSE
             content = response.read(limit + 1)
             if len(content) > limit:
                 raise ProtocolError('本地接入响应超出大小上限')
@@ -556,19 +556,29 @@ class AgentWeChatAdapter:
         value=self.request('GET',PREFIX+'/messages/'+_segment(message_id)+'/media')
         items=value.get('items')
         if not isinstance(items,list) or len(items)>20:raise ProtocolError('媒体附件列表无效')
-        max_bytes = 25*1024*1024 if kind=='video' else 10*1024*1024
+        max_bytes = 60*1024*1024 if kind=='video' else 10*1024*1024
         result=[]
+        oversize_skipped=False
         for a in items:
             if not isinstance(a,dict) or a.get('accountId')!=NATIVE_ACCOUNT or a.get('messageId')!=message_id:raise ProtocolError('媒体归属不匹配')
             if a.get('kind')!=kind:continue
             if not _string(a.get('id')) or a.get('state') not in ('pending','available','expired','unsupported','failed'):raise ProtocolError('媒体状态无效')
             size=a.get('byteLength') if a['state']=='available' else a.get('advertisedByteLength')
-            if size is not None and (type(size) is not int or not 0<size<=max_bytes):raise Invalid(f'媒体超过 {max_bytes//(1024*1024)} MiB 或大小无效')
+            if size is not None and (type(size) is not int or size<=0):
+                raise Invalid(f'媒体超过 {max_bytes//(1024*1024)} MiB 或大小无效')
+            if size is not None and size>max_bytes:
+                if kind=='video':
+                    # Skip an oversize raw original variant so smaller normal/thumbnail variants remain usable.
+                    oversize_skipped=True
+                    continue
+                raise Invalid(f'媒体超过 {max_bytes//(1024*1024)} MiB 或大小无效')
             if a['state']=='available' and (size is None or not isinstance(a.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',a['sha256'])):raise ProtocolError('媒体完整性信息缺失')
             if a.get('variant') not in ('thumbnail','standard','original','normal','encoded'):raise ProtocolError('媒体副本类型无效')
             result.append({'id':a['id'],'kind':kind,'state':a['state'],'size':size,'sha256':a.get('sha256'),
                 'mime':a.get('contentType'),'variant':a['variant'],'job_id':a.get('jobId') if _string(a.get('jobId')) else '',
                 'retryable':a.get('retryable') is True})
+        if not result and oversize_skipped:
+            raise Invalid(f'媒体超过 {max_bytes//(1024*1024)} MiB 或大小无效')
         return result
 
     def download_media(self,message_id,asset):
